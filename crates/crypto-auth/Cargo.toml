@@ -21,7 +21,8 @@ hmac = "0.12"
 nenjo = { workspace = true }
 nenjo-events = { workspace = true }
 nenjo-platform = { workspace = true }
-rand_core = { workspace = true, features = ["getrandom"] }
+rand_core = { workspace = true }
+getrandom = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

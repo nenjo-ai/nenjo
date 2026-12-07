@@ -76,7 +76,7 @@ hkdf = { workspace = true }
 aes-gcm = { workspace = true, features = ["std"] }
 ed25519-dalek = { workspace = true, features = ["rand_core"] }
 x25519-dalek = { workspace = true, features = ["static_secrets"] }
-rand_core = { workspace = true, features = ["getrandom"] }
+getrandom = { workspace = true }
 zeroize = { workspace = true, features = ["zeroize_derive"] }
 glob = { workspace = true }
 hayro = { workspace = true }

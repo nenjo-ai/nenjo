@@ -82,14 +82,18 @@ pub(crate) fn wrap_ack_for_recipient(
 ) -> Result<WrappedAccountContentKey> {
     let recipient_public_bytes = decode_fixed::<32>(recipient_public_key, "recipient_public_key")?;
     let recipient_public = X25519PublicKey::from(recipient_public_bytes);
-    let ephemeral_secret = StaticSecret::random_from_rng(rand_core::OsRng);
+    let ephemeral_secret =
+        StaticSecret::random_from_rng(&mut rand_core::UnwrapErr(getrandom::SysRng));
     let ephemeral_public = X25519PublicKey::from(&ephemeral_secret);
     let shared_secret = ephemeral_secret.diffie_hellman(&recipient_public);
     let wrap_key = derive_wrap_key(shared_secret.as_bytes())?;
 
     let cipher = Aes256Gcm::new((&wrap_key).into());
     let mut nonce_bytes = [0_u8; 12];
-    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce_bytes);
+    rand_core::Rng::fill_bytes(
+        &mut rand_core::UnwrapErr(getrandom::SysRng),
+        &mut nonce_bytes,
+    );
     let nonce = Nonce::from(nonce_bytes);
     let ciphertext = cipher
         .encrypt(&nonce, ack.as_ref())

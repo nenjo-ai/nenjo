@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
-use nenjo::LocalRoutineExecutionWatcher;
+use nenjo::LocalRuntimeExecutionWatcher;
 use nenjo_crypto_auth::WrappedAccountContentKey as AuthWrappedAccountContentKey;
 use nenjo_events::WrappedAccountContentKey as EventWrappedAccountContentKey;
 use nenjo_events::{OrganizationSettings, TaskScheduleAssignment};
@@ -96,7 +96,7 @@ pub struct CommandContext {
     pub manifest_change_lock: Arc<tokio::sync::Mutex<()>>,
     /// Organization settings captured when this command began handling.
     pub organization_settings: OrganizationSettings,
-    pub(crate) local_execution_watcher: LocalRoutineExecutionWatcher,
+    pub(crate) local_execution_watcher: LocalRuntimeExecutionWatcher,
 }
 
 // ---------------------------------------------------------------------------
@@ -118,7 +118,7 @@ pub struct WorkerRuntime {
     manifest_cache: Arc<WorkerManifestCache>,
     manifest_change_lock: Arc<tokio::sync::Mutex<()>>,
     organization_settings: ArcSwap<OrganizationSettings>,
-    local_execution_watcher: LocalRoutineExecutionWatcher,
+    pub(crate) local_execution_watcher: LocalRuntimeExecutionWatcher,
     seen_message_ids: SeenMessageIds,
     shutdown: CancellationToken,
 }
@@ -365,7 +365,7 @@ mod tests {
     use crate::sessions::{WorkerSessionRuntime, WorkerSessionStores};
     use crate::skills::SkillRegistry;
     use nenjo::LocalManifestStore;
-    use nenjo::LocalRoutineExecutionWatcher;
+    use nenjo::LocalRuntimeExecutionWatcher;
     use nenjo_platform::api_client::ApiClient;
     use std::sync::Arc;
     use tempfile::tempdir;
@@ -408,7 +408,7 @@ mod tests {
             provider_registry: provider_registry.clone(),
             manifest_cache: manifest_cache.clone(),
             manifest_refresh: ManifestRefreshHandle::default(),
-            local_execution_watcher: LocalRoutineExecutionWatcher::default(),
+            local_execution_watcher: LocalRuntimeExecutionWatcher::default(),
         })
         .await
         .unwrap();
@@ -431,7 +431,7 @@ mod tests {
                 skill_registry,
                 manifest_cache,
                 manifest_change_lock,
-                local_execution_watcher: LocalRoutineExecutionWatcher::default(),
+                local_execution_watcher: LocalRuntimeExecutionWatcher::default(),
             },
             config,
         )

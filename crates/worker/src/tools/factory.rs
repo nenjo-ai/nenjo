@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use nenjo::manifest::AgentManifest;
 use nenjo::skills::{SkillProvider, SkillRuntimeState};
 use nenjo::{
-    LocalRoutineExecutionWatcher, ToolAutonomy, ToolContext, ToolFactory, ToolSecurity,
+    LocalRuntimeExecutionWatcher, ToolAutonomy, ToolContext, ToolFactory, ToolSecurity,
     WatchExecutionRunTool,
 };
 use nenjo_platform::{
@@ -119,7 +119,7 @@ where
     external_mcp: Arc<ExternalMcpPool>,
     skill_registry: Arc<SkillRegistry>,
     platform: PlatformToolServices,
-    local_execution_watcher: LocalRoutineExecutionWatcher,
+    local_execution_watcher: LocalRuntimeExecutionWatcher,
     file_mutations: Arc<FileMutationCoordinator>,
     shell_admission: nenjo::concurrency::AdmissionPool,
     session_history: Option<crate::tools::session_history::SessionHistoryBackend>,
@@ -194,7 +194,7 @@ where
             external_mcp,
             skill_registry,
             platform,
-            local_execution_watcher: LocalRoutineExecutionWatcher::default(),
+            local_execution_watcher: LocalRuntimeExecutionWatcher::default(),
             file_mutations: Arc::new(FileMutationCoordinator::default()),
             session_history: None,
             session_search: None,
@@ -222,7 +222,7 @@ where
 
     pub(crate) fn with_local_execution_watcher(
         mut self,
-        watcher: LocalRoutineExecutionWatcher,
+        watcher: LocalRuntimeExecutionWatcher,
     ) -> Self {
         self.local_execution_watcher = watcher;
         self

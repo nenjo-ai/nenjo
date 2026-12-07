@@ -45,9 +45,10 @@ pub use types::{
     StepResult, StepType,
 };
 pub use watch::{
-    LocalRoutineExecutionRegistration, LocalRoutineExecutionWatcher, RuntimeExecutionEvent,
+    LocalRuntimeExecutionRegistration, LocalRuntimeExecutionWatcher, RuntimeExecutionEvent,
     RuntimeExecutionProgress, RuntimeExecutionStatus, RuntimeExecutionSubscription,
-    RuntimeExecutionWatcher, WatchExecutionRunTool, start_runtime_execution_watch,
+    RuntimeExecutionWatcher, TaskExecutionUpdate, TaskExecutionWatch, TaskExecutionWatchState,
+    TaskRuntimeWatchSource, WatchExecutionRunTool, start_runtime_execution_watch,
 };
 
 pub(crate) fn with_routine_step_max_turns<P>(

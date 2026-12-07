@@ -70,9 +70,10 @@ pub use provider::{
     TypedModelProviderFactory,
 };
 pub use routines::{
-    LocalRoutineExecutionRegistration, LocalRoutineExecutionWatcher, RuntimeExecutionEvent,
+    LocalRuntimeExecutionRegistration, LocalRuntimeExecutionWatcher, RuntimeExecutionEvent,
     RuntimeExecutionProgress, RuntimeExecutionStatus, RuntimeExecutionSubscription,
-    RuntimeExecutionWatcher, WatchExecutionRunTool, start_runtime_execution_watch,
+    RuntimeExecutionWatcher, TaskExecutionUpdate, TaskExecutionWatch, TaskExecutionWatchState,
+    TaskRuntimeWatchSource, WatchExecutionRunTool, start_runtime_execution_watch,
 };
 pub use skills::{
     ActiveSkill, ListInstalledSkillsTool, LoadedSkill, SkillProvider, SkillRuntimeState,

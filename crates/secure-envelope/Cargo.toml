@@ -18,7 +18,7 @@ nenjo-eventbus = { workspace = true }
 nenjo-events = { workspace = true }
 nenjo-platform = { workspace = true }
 nenjo = { workspace = true }
-rand_core = { workspace = true, features = ["getrandom"] }
+rand_core = "0.6.4"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tracing = { workspace = true }

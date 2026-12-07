@@ -10,7 +10,7 @@ use nenjo_events::EncryptedPayload;
 use uuid::Uuid;
 
 use crate::runtime::GitLocks;
-use nenjo::LocalRoutineExecutionWatcher;
+use nenjo::LocalRuntimeExecutionWatcher;
 
 #[derive(Clone)]
 pub struct TaskCommandContext<S, W> {
@@ -22,7 +22,7 @@ pub struct TaskCommandContext<S, W> {
     /// Authenticated platform client used for durable continuation fetches and
     /// active artifact operations.
     pub platform_api: Arc<nenjo_platform::ApiClient>,
-    pub(crate) local_execution_watcher: LocalRoutineExecutionWatcher,
+    pub(crate) local_execution_watcher: LocalRuntimeExecutionWatcher,
 }
 
 #[async_trait]
