@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.44.0](https://github.com/nenjo-ai/nenjo/compare/v0.43.0...v0.44.0) - 2026-12-07
+
+### Other
+
+- Make watch_execution_run cover task-runtime runs and wake wait on terminal ([#140](https://github.com/nenjo-ai/nenjo/pull/140))
+- Finalized core feature improvements ([#56](https://github.com/nenjo-ai/nenjo/pull/56))
+
 ## [0.43.0](https://github.com/nenjo-ai/nenjo/compare/v0.42.0...v0.43.0) - 2026-11-29
 
 ### Other
