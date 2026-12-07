@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use nenjo::LocalRoutineExecutionWatcher;
+use nenjo::LocalRuntimeExecutionWatcher;
 use nenjo::Manifest;
 use nenjo::arguments::{ArgumentValueType, ResolvedArgumentBinding};
 use nenjo::manifest::ManifestIdentity;
@@ -58,7 +58,7 @@ pub(crate) struct ProviderBuildContext<'a> {
     pub(crate) provider_registry: Arc<ModelProviderRegistry>,
     pub(crate) manifest_cache: Arc<WorkerManifestCache>,
     pub(crate) manifest_refresh: ManifestRefreshHandle,
-    pub(crate) local_execution_watcher: LocalRoutineExecutionWatcher,
+    pub(crate) local_execution_watcher: LocalRuntimeExecutionWatcher,
 }
 
 /// Applies a platform mutation to the worker's canonical cache and live
@@ -120,7 +120,7 @@ pub struct WorkerAssembly {
     pub skill_registry: Arc<SkillRegistry>,
     pub manifest_cache: Arc<WorkerManifestCache>,
     pub manifest_change_lock: Arc<tokio::sync::Mutex<()>>,
-    pub(crate) local_execution_watcher: LocalRoutineExecutionWatcher,
+    pub(crate) local_execution_watcher: LocalRuntimeExecutionWatcher,
 }
 
 #[derive(Clone)]
@@ -185,7 +185,7 @@ impl WorkerAssembly {
         });
         let manifest_change_lock = Arc::new(tokio::sync::Mutex::new(()));
         let manifest_refresh = ManifestRefreshHandle::default();
-        let local_execution_watcher = LocalRoutineExecutionWatcher::default();
+        let local_execution_watcher = LocalRuntimeExecutionWatcher::default();
 
         let local_manifest_loader = LocalManifestStore::new(&config.manifests_dir);
         let provider_registry = Arc::new(ModelProviderRegistry::new(config.into()));
@@ -611,7 +611,7 @@ mod tests {
             provider_registry,
             manifest_cache: cache.clone(),
             manifest_refresh: ManifestRefreshHandle::default(),
-            local_execution_watcher: LocalRoutineExecutionWatcher::default(),
+            local_execution_watcher: LocalRuntimeExecutionWatcher::default(),
         })
         .await
         .unwrap();

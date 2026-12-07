@@ -3,11 +3,16 @@
 use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use dashmap::DashMap;
+use nenjo::{
+    Slug, TaskExecutionUpdate, TaskExecutionWatch, TaskExecutionWatchState, TaskRuntimeWatchSource,
+};
 use nenjo_events::{
     Command, Response, TaskEncryptedContent, TaskExecutionOrigin,
     TaskExecutionState as WireTaskExecutionState, TaskExecutionTrigger, TaskScheduleAssignment,
 };
+use nenjo_harness::local_runtime::FileTaskRuntimeStore;
 use nenjo_harness::{
     TaskContent, TaskExecutionState, TaskExecutorOutcome, TaskRuntimeEvent, TaskSchedule,
     TaskSubmission, TaskTrigger,
@@ -170,6 +175,65 @@ pub(crate) fn task_runtime_response(event: TaskRuntimeEvent) -> Response {
         origin,
         revision: item.revision,
         recovered: item.recovered,
+    }
+}
+
+/// Map a durable inbox item's lifecycle into the watch state vocabulary.
+pub(crate) fn task_execution_watch_state(state: &TaskExecutionState) -> TaskExecutionWatchState {
+    match state {
+        TaskExecutionState::Queued => TaskExecutionWatchState::Queued,
+        TaskExecutionState::Running => TaskExecutionWatchState::Running,
+        TaskExecutionState::WaitingForHuman => TaskExecutionWatchState::WaitingForHuman,
+        TaskExecutionState::Completed => TaskExecutionWatchState::Completed,
+        TaskExecutionState::Failed { error } => TaskExecutionWatchState::Failed {
+            error: error.clone(),
+        },
+        TaskExecutionState::Cancelled => TaskExecutionWatchState::Cancelled,
+        TaskExecutionState::Rejected { reason } => TaskExecutionWatchState::Rejected {
+            reason: reason.clone(),
+        },
+    }
+}
+
+/// Progress label for one inbox item; derived from the task slug if any.
+fn task_execution_label(item: &nenjo_harness::TaskInboxItem) -> Slug {
+    item.submission
+        .content
+        .slug
+        .as_deref()
+        .map(Slug::derive)
+        .unwrap_or_else(|| Slug::derive_with_fallback(&item.submission.content.title, "task"))
+}
+
+pub(crate) fn task_execution_watch(item: &nenjo_harness::TaskInboxItem) -> TaskExecutionWatch {
+    TaskExecutionWatch {
+        execution_run_id: item.submission.execution_run_id,
+        title: item.submission.content.title.clone(),
+        label: task_execution_label(item),
+        state: task_execution_watch_state(&item.state),
+    }
+}
+
+pub(crate) fn task_execution_update(item: &nenjo_harness::TaskInboxItem) -> TaskExecutionUpdate {
+    TaskExecutionUpdate {
+        execution_run_id: item.submission.execution_run_id,
+        title: item.submission.content.title.clone(),
+        label: task_execution_label(item),
+        state: task_execution_watch_state(&item.state),
+    }
+}
+
+/// Durable read source for watches, backed by the local task-runtime store.
+pub(crate) struct TaskRuntimeWatchLookup(pub(crate) Arc<FileTaskRuntimeStore>);
+
+#[async_trait]
+impl TaskRuntimeWatchSource for TaskRuntimeWatchLookup {
+    async fn lookup(&self, execution_run_id: Uuid) -> Result<Option<TaskExecutionWatch>> {
+        Ok(self
+            .0
+            .find(execution_run_id)
+            .await?
+            .map(|item| task_execution_watch(&item)))
     }
 }
 
@@ -500,5 +564,71 @@ mod tests {
 
         assert!(responses.artifacts.is_none());
         assert!(pending.contains_key(&execution_run_id));
+    }
+    #[test]
+    fn task_execution_update_maps_harness_states() {
+        use nenjo::TaskExecutionWatchState;
+
+        let update = |state: nenjo_harness::TaskExecutionState| {
+            crate::task_runtime_adapter::task_execution_update(&runtime_event(state).item)
+        };
+        assert_eq!(
+            update(TaskExecutionState::Queued).state,
+            TaskExecutionWatchState::Queued
+        );
+        assert_eq!(
+            update(TaskExecutionState::Running).state,
+            TaskExecutionWatchState::Running
+        );
+        assert_eq!(
+            update(TaskExecutionState::WaitingForHuman).state,
+            TaskExecutionWatchState::WaitingForHuman
+        );
+        assert_eq!(
+            update(TaskExecutionState::Completed).state,
+            TaskExecutionWatchState::Completed
+        );
+        assert_eq!(
+            update(TaskExecutionState::Failed {
+                error: "provider timeout".to_string(),
+            })
+            .state,
+            TaskExecutionWatchState::Failed {
+                error: "provider timeout".to_string(),
+            }
+        );
+        assert_eq!(
+            update(TaskExecutionState::Cancelled).state,
+            TaskExecutionWatchState::Cancelled
+        );
+        assert_eq!(
+            update(TaskExecutionState::Rejected {
+                reason: "overlapping execution".to_string(),
+            })
+            .state,
+            TaskExecutionWatchState::Rejected {
+                reason: "overlapping execution".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn task_execution_watch_label_prefers_task_slug_and_derives_fallback() {
+        let item = runtime_event(nenjo_harness::TaskExecutionState::Running);
+        let mut with_slug = item.item.clone();
+        with_slug.submission.content.slug = Some("Weekly Gmail Sweep".to_string());
+        assert_eq!(
+            crate::task_runtime_adapter::task_execution_update(&with_slug)
+                .label
+                .to_string(),
+            "weekly-gmail-sweep"
+        );
+        let without_slug = item.item;
+        assert_eq!(
+            crate::task_runtime_adapter::task_execution_update(&without_slug)
+                .label
+                .to_string(),
+            "task"
+        );
     }
 }

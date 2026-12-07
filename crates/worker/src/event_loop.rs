@@ -16,8 +16,8 @@ use uuid::Uuid;
 
 use crate::runtime::WorkerRuntime;
 use crate::task_runtime_adapter::{
-    PendingTaskArtifacts, WorkerTaskExecutor, persist_schedule_cache, task_runtime_responses,
-    task_schedule, task_submission,
+    PendingTaskArtifacts, TaskRuntimeWatchLookup, WorkerTaskExecutor, persist_schedule_cache,
+    task_execution_update, task_runtime_responses, task_schedule, task_submission,
 };
 
 #[derive(Debug, Clone)]
@@ -330,6 +330,9 @@ where
     let mut command_tasks = JoinSet::new();
     let (state_dir, max_concurrency, terminal_receipts) = runtime.task_inbox_settings();
     let task_store = Arc::new(FileTaskRuntimeStore::open(state_dir, terminal_receipts)?);
+    runtime
+        .local_execution_watcher
+        .attach_task_source(Arc::new(TaskRuntimeWatchLookup(task_store.clone())));
     let base_context = runtime.command_context(
         org_id,
         worker_id,
@@ -400,11 +403,13 @@ where
     let task_event_sender = system_response_tx.clone();
     let task_artifact_tx = response_tx.clone();
     let task_event_shutdown = runtime.shutdown_token();
+    let task_watch_hook = runtime.local_execution_watcher.clone();
     let task_event_handle = tokio::spawn(async move {
         loop {
             tokio::select! {
                 event = task_events.recv() => match event {
                     Some(event) => {
+                        task_watch_hook.publish_task_transition(task_execution_update(&event.item));
                         let requested_by = event.item.submission.requested_by;
                         let responses = task_runtime_responses(event, &pending_task_artifacts);
                         if task_event_sender.send(responses.lifecycle).is_ok()

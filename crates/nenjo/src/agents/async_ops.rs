@@ -597,6 +597,20 @@ impl AsyncOperationHandle {
             .await;
     }
 
+    /// Signal that the operation is waiting for external input. Wakes the
+    /// parent like a terminal result without ending the operation.
+    pub async fn needs_input(&self, question: impl Into<String>, context: Option<String>) {
+        self.handle
+            .complete(
+                AsyncOpSignal::NeedsInput {
+                    question: truncate(&question.into(), 500),
+                    context: context.map(|value| truncate(&value, 1000)),
+                },
+                self.events_tx.clone(),
+            )
+            .await;
+    }
+
     pub async fn transcript(&self, event: AsyncOperationTranscriptEvent) {
         self.handle.transcript(event, self.events_tx.clone()).await;
     }

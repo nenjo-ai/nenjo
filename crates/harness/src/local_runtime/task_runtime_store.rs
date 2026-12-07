@@ -78,6 +78,21 @@ impl FileTaskRuntimeStore {
         Ok(store)
     }
 
+    /// Return the locally retained inbox receipt for `execution_run_id`.
+    ///
+    /// This is a read-only snapshot of the local durable state; unlike the
+    /// `TaskRuntimeStore` trait it does not reserve or transition anything.
+    pub async fn find(&self, execution_run_id: Uuid) -> Result<Option<TaskInboxItem>> {
+        Ok(self
+            .snapshot
+            .lock()
+            .await
+            .inbox
+            .iter()
+            .find(|item| item.submission.execution_run_id == execution_run_id)
+            .cloned())
+    }
+
     fn persist_blocking(&self, snapshot: &TaskRuntimeSnapshot) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(snapshot).context("serialize task runtime")?;
         let temporary = self.path.with_extension("json.tmp");
