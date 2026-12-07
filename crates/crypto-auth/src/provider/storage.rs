@@ -6,7 +6,8 @@ use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use chrono::Utc;
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use rand_core::OsRng;
+use getrandom::SysRng;
+use rand_core::UnwrapErr;
 use serde::Serialize;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
@@ -24,9 +25,9 @@ pub(super) fn load_or_create_identity(root: &Path) -> Result<StoredWorkerIdentit
         return read_json(&path);
     }
 
-    let enc_secret = StaticSecret::random_from_rng(OsRng);
+    let enc_secret = StaticSecret::random_from_rng(&mut UnwrapErr(SysRng));
     let enc_public = X25519PublicKey::from(&enc_secret);
-    let sign_secret = SigningKey::generate(&mut OsRng);
+    let sign_secret = SigningKey::generate(&mut UnwrapErr(SysRng));
     let sign_public = VerifyingKey::from(&sign_secret);
 
     let identity = StoredWorkerIdentity {
