@@ -183,9 +183,7 @@ pub(crate) fn summarize_turn_event(event: &nenjo::TurnEvent) -> String {
             messages_before,
             messages_after,
             ..
-        } => format!(
-            "compaction_applied(level={level:?}, {messages_before}->{messages_after})"
-        ),
+        } => format!("compaction_applied(level={level:?}, {messages_before}->{messages_after})"),
         nenjo::TurnEvent::ContextUsage {
             request_id,
             percent_used,

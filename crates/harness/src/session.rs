@@ -1195,7 +1195,9 @@ mod tests {
         ArtifactId, ArtifactInput, ArtifactInputSource, ArtifactRef, ArtifactSize, MediaType,
         Sha256Digest, ToolResultMessage,
     };
-    use nenjo_sessions::{SessionRuntimeEvent, SessionTranscriptEvent, SessionTranscriptEventPayload};
+    use nenjo_sessions::{
+        SessionRuntimeEvent, SessionTranscriptEvent, SessionTranscriptEventPayload,
+    };
 
     #[test]
     fn replay_honors_history_compacted_rewrite() {

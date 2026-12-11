@@ -645,9 +645,7 @@ pub fn summarize_turn_event(event: &nenjo::TurnEvent) -> String {
             messages_before,
             messages_after,
             ..
-        } => format!(
-            "compaction_applied(level={level:?}, {messages_before}->{messages_after})"
-        ),
+        } => format!("compaction_applied(level={level:?}, {messages_before}->{messages_after})"),
         nenjo::TurnEvent::ContextUsage {
             request_id,
             percent_used,
@@ -1362,8 +1360,7 @@ pub fn turn_event_to_workflow_step_response(
         nenjo::TurnEvent::SubAgentTranscript { .. } => None,
         nenjo::TurnEvent::AsyncOperationTranscript { .. } => None,
         nenjo::TurnEvent::TranscriptMessage { .. } => None,
-        nenjo::TurnEvent::CompactionApplied { .. }
-        | nenjo::TurnEvent::ContextUsage { .. } => None,
+        nenjo::TurnEvent::CompactionApplied { .. } | nenjo::TurnEvent::ContextUsage { .. } => None,
         nenjo::TurnEvent::Paused | nenjo::TurnEvent::Resumed => None,
     }
 }
@@ -1733,16 +1730,18 @@ mod tests {
             session_id,
         );
         match compacted.as_slice() {
-            [StreamEvent::CompactionApplied {
-                run_id,
-                level,
-                ai_assisted,
-                messages_before,
-                messages_after,
-                estimated_tokens_before,
-                estimated_tokens_after,
-                percent_used,
-            }] => {
+            [
+                StreamEvent::CompactionApplied {
+                    run_id,
+                    level,
+                    ai_assisted,
+                    messages_before,
+                    messages_after,
+                    estimated_tokens_before,
+                    estimated_tokens_after,
+                    percent_used,
+                },
+            ] => {
                 assert_eq!(run_id, "run-1");
                 assert_eq!(level, "history_summarized");
                 assert!(ai_assisted);
@@ -1768,14 +1767,16 @@ mod tests {
             session_id,
         );
         match context.as_slice() {
-            [StreamEvent::ContextUsage {
-                run_id,
-                request_id,
-                used_tokens,
-                window_tokens,
-                percent_used,
-                source,
-            }] => {
+            [
+                StreamEvent::ContextUsage {
+                    run_id,
+                    request_id,
+                    used_tokens,
+                    window_tokens,
+                    percent_used,
+                    source,
+                },
+            ] => {
                 assert_eq!(run_id, "run-1");
                 assert_eq!(request_id, "req-1");
                 assert_eq!(*used_tokens, 400_000);

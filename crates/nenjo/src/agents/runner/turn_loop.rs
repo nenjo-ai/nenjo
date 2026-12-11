@@ -25,7 +25,6 @@ use super::compaction::{
     estimate_serialized_messages_bytes, percent_used, truncate, truncate_old_tool_arguments,
     truncate_str,
 };
-use nenjo_models::{CompactionLevel, ContextUsageSource};
 use super::tool_calls::{normalize_tool_call_arguments, tool_for_call};
 use super::types::{
     ToolCall, TurnEvent, TurnInputReceiver, TurnLoopConfig, TurnLoopError, TurnOutput,
@@ -43,6 +42,7 @@ use nenjo_models::{
     ChatMessage, ChatRequest, ConversationMessage, ProviderStreamEvent, ProviderToolTrace,
     ToolOutput, ToolResultMessage,
 };
+use nenjo_models::{CompactionLevel, ContextUsageSource};
 
 /// How a turn is allowed to reach a successful terminal state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1990,7 +1990,9 @@ mod tests {
             usage: Default::default(),
             message: "This server's maximum context length is 524288 tokens, but the rendered prompt has 524590 tokens".to_string(),
         };
-        assert!(is_context_overflow_error(&anyhow::Error::new(terminal_overflow)));
+        assert!(is_context_overflow_error(&anyhow::Error::new(
+            terminal_overflow
+        )));
 
         let terminal_other = nenjo_models::ResponseTerminationError {
             reason: nenjo_models::ResponseTermination::Failed,
@@ -1998,7 +2000,9 @@ mod tests {
             usage: Default::default(),
             message: "rate limited".to_string(),
         };
-        assert!(!is_context_overflow_error(&anyhow::Error::new(terminal_other)));
+        assert!(!is_context_overflow_error(&anyhow::Error::new(
+            terminal_other
+        )));
     }
 
     impl DeliveryProbe {

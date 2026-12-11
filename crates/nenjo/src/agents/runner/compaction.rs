@@ -106,9 +106,12 @@ pub(crate) fn estimate_serialized_messages_bytes(messages: &[ConversationMessage
 
 pub(crate) fn percent_used(tokens: usize, window_tokens: u64) -> u8 {
     let window = window_tokens.max(1);
-    u8::try_from(tokens.saturating_mul(100) / window as usize).unwrap_or(100).min(100)
+    u8::try_from(tokens.saturating_mul(100) / window as usize)
+        .unwrap_or(100)
+        .min(100)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_compaction_applied(
     events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
     level: CompactionLevel,
@@ -134,6 +137,7 @@ pub(crate) fn emit_compaction_applied(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn compact_messages_with_summary<P>(
     provider: &P,
     model: &str,
@@ -149,30 +153,28 @@ where
 {
     compact_messages_without_drop(messages, max_tokens, estimator, events_tx, window_tokens);
 
-    if estimator.estimate(messages) > max_tokens {
-        if let Some(candidate) = find_phase3_candidate(messages, max_tokens, estimator) {
-            if let Some(summary) =
-                summarize_message_span(provider, model, temperature, &messages[candidate.clone()])
-                    .await?
-            {
-                let candidate_tokens = estimator.estimate(&messages[candidate.clone()]);
-                let summary_tokens = estimator.estimate(std::slice::from_ref(&summary));
-                if summary_tokens * 5 <= candidate_tokens * 4 {
-                    let messages_before = messages.len();
-                    let tokens_before = estimator.estimate(messages);
-                    replace_range_with_summary(messages, candidate, summary);
-                    emit_compaction_applied(
-                        events_tx,
-                        CompactionLevel::HistorySummarized,
-                        messages_before,
-                        messages.len(),
-                        tokens_before,
-                        estimator.estimate(messages),
-                        window_tokens,
-                        messages,
-                    );
-                }
-            }
+    if estimator.estimate(messages) > max_tokens
+        && let Some(candidate) = find_phase3_candidate(messages, max_tokens, estimator)
+        && let Some(summary) =
+            summarize_message_span(provider, model, temperature, &messages[candidate.clone()])
+                .await?
+    {
+        let candidate_tokens = estimator.estimate(&messages[candidate.clone()]);
+        let summary_tokens = estimator.estimate(std::slice::from_ref(&summary));
+        if summary_tokens * 5 <= candidate_tokens * 4 {
+            let messages_before = messages.len();
+            let tokens_before = estimator.estimate(messages);
+            replace_range_with_summary(messages, candidate, summary);
+            emit_compaction_applied(
+                events_tx,
+                CompactionLevel::HistorySummarized,
+                messages_before,
+                messages.len(),
+                tokens_before,
+                estimator.estimate(messages),
+                window_tokens,
+                messages,
+            );
         }
     }
 
@@ -227,7 +229,9 @@ pub(crate) fn compact_messages_emergency(
     compact_messages_without_drop(messages, max_tokens, estimator, events_tx, window_tokens);
     let messages_before = messages.len();
     let tokens_before = estimator.estimate(messages);
-    if estimator.estimate(messages) > max_tokens && drop_oldest_messages(messages, max_tokens, estimator) {
+    if estimator.estimate(messages) > max_tokens
+        && drop_oldest_messages(messages, max_tokens, estimator)
+    {
         emit_compaction_applied(
             events_tx,
             CompactionLevel::EmergencyCompaction,
@@ -242,7 +246,7 @@ pub(crate) fn compact_messages_emergency(
 }
 
 fn compact_messages_without_drop(
-    messages: &mut Vec<ConversationMessage>,
+    messages: &mut [ConversationMessage],
     max_tokens: usize,
     estimator: TokenEstimator,
     events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
@@ -1418,15 +1422,20 @@ mod tests {
         let levels: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
-                TurnEvent::CompactionApplied { level, ai_assisted, messages, .. } =>
-                    Some((*level, *ai_assisted, messages.len())),
+                TurnEvent::CompactionApplied {
+                    level,
+                    ai_assisted,
+                    messages,
+                    ..
+                } => Some((*level, *ai_assisted, messages.len())),
                 _ => None,
             })
             .collect();
 
         assert!(
-            levels.iter().any(|(level, ai, _)| *level == CompactionLevel::ToolResultsTruncated
-                && !ai),
+            levels
+                .iter()
+                .any(|(level, ai, _)| *level == CompactionLevel::ToolResultsTruncated && !ai),
             "phase 1 should emit persisted tool-result truncation events: {levels:?}"
         );
         for (level, ai, _) in &levels {
