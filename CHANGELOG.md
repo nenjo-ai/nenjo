@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.45.0](https://github.com/nenjo-ai/nenjo/compare/v0.44.0...v0.45.0) - 2026-12-11
+
+### Added
+
+- *(events,harness,nenjo)* persist every compaction level and report context usage ([#142](https://github.com/nenjo-ai/nenjo/pull/142))
+
+### Other
+
+- Finalized core feature improvements ([#56](https://github.com/nenjo-ai/nenjo/pull/56))
+
 ## [0.44.0](https://github.com/nenjo-ai/nenjo/compare/v0.43.0...v0.44.0) - 2026-12-07
 
 ### Other
