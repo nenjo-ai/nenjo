@@ -5,7 +5,8 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 use nenjo_models::{
-    ChatRequest, ChatRole, ConversationMessage, ModelProvider, RuntimeContextScope, ToolOutputPart,
+    ChatRequest, ChatRole, CompactionLevel, ConversationMessage, ModelProvider,
+    RuntimeContextScope, ToolOutputPart,
 };
 
 use super::types::TurnEvent;
@@ -103,6 +104,40 @@ pub(crate) fn estimate_serialized_messages_bytes(messages: &[ConversationMessage
     messages.iter().map(estimate_serialized_bytes).sum()
 }
 
+pub(crate) fn percent_used(tokens: usize, window_tokens: u64) -> u8 {
+    let window = window_tokens.max(1);
+    u8::try_from(tokens.saturating_mul(100) / window as usize)
+        .unwrap_or(100)
+        .min(100)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_compaction_applied(
+    events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
+    level: CompactionLevel,
+    messages_before: usize,
+    messages_after: usize,
+    tokens_before: usize,
+    tokens_after: usize,
+    window_tokens: u64,
+    messages: &[ConversationMessage],
+) {
+    if let Some(tx) = events_tx {
+        let percent_used = percent_used(tokens_after, window_tokens);
+        let _ = tx.send(TurnEvent::CompactionApplied {
+            level,
+            ai_assisted: level.ai_assisted(),
+            messages_before,
+            messages_after,
+            estimated_tokens_before: tokens_before,
+            estimated_tokens_after: tokens_after,
+            percent_used,
+            messages: messages.to_vec(),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn compact_messages_with_summary<P>(
     provider: &P,
     model: &str,
@@ -111,47 +146,53 @@ pub(crate) async fn compact_messages_with_summary<P>(
     max_tokens: usize,
     estimator: TokenEstimator,
     events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
+    window_tokens: u64,
 ) -> Result<()>
 where
     P: ModelProvider + ?Sized,
 {
-    let messages_before = messages.len();
+    compact_messages_without_drop(messages, max_tokens, estimator, events_tx, window_tokens);
 
-    compact_messages_without_drop(messages, max_tokens, estimator);
-
-    let summarized = if estimator.estimate(messages) > max_tokens {
-        if let Some(candidate) = find_phase3_candidate(messages, max_tokens, estimator) {
-            if let Some(summary) =
-                summarize_message_span(provider, model, temperature, &messages[candidate.clone()])
-                    .await?
-            {
-                let candidate_tokens = estimator.estimate(&messages[candidate.clone()]);
-                let summary_tokens = estimator.estimate(std::slice::from_ref(&summary));
-                if summary_tokens * 5 <= candidate_tokens * 4 {
-                    replace_range_with_summary(messages, candidate, summary);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        } else {
-            false
+    if estimator.estimate(messages) > max_tokens
+        && let Some(candidate) = find_phase3_candidate(messages, max_tokens, estimator)
+        && let Some(summary) =
+            summarize_message_span(provider, model, temperature, &messages[candidate.clone()])
+                .await?
+    {
+        let candidate_tokens = estimator.estimate(&messages[candidate.clone()]);
+        let summary_tokens = estimator.estimate(std::slice::from_ref(&summary));
+        if summary_tokens * 5 <= candidate_tokens * 4 {
+            let messages_before = messages.len();
+            let tokens_before = estimator.estimate(messages);
+            replace_range_with_summary(messages, candidate, summary);
+            emit_compaction_applied(
+                events_tx,
+                CompactionLevel::HistorySummarized,
+                messages_before,
+                messages.len(),
+                tokens_before,
+                estimator.estimate(messages),
+                window_tokens,
+                messages,
+            );
         }
-    } else {
-        false
-    };
-
-    if estimator.estimate(messages) > max_tokens {
-        drop_oldest_messages(messages, max_tokens, estimator);
     }
 
-    if summarized && let Some(tx) = events_tx {
-        let _ = tx.send(TurnEvent::MessageCompacted {
-            messages_before,
-            messages_after: messages.len(),
-        });
+    if estimator.estimate(messages) > max_tokens {
+        let messages_before = messages.len();
+        let tokens_before = estimator.estimate(messages);
+        if drop_oldest_messages(messages, max_tokens, estimator) {
+            emit_compaction_applied(
+                events_tx,
+                CompactionLevel::HistoryDropped,
+                messages_before,
+                messages.len(),
+                tokens_before,
+                estimator.estimate(messages),
+                window_tokens,
+                messages,
+            );
+        }
     }
 
     Ok(())
@@ -169,24 +210,38 @@ where
 #[cfg(test)]
 fn compact_messages(messages: &mut Vec<ConversationMessage>, max_tokens: usize) {
     let estimator = TokenEstimator::default();
-    compact_messages_without_drop(messages, max_tokens, estimator);
-    if estimator.estimate(messages) > max_tokens {
-        drop_oldest_messages(messages, max_tokens, estimator);
-    }
+    compact_messages_without_drop(messages, max_tokens, estimator, None, 0);
+    drop_oldest_messages(messages, max_tokens, estimator);
 }
 
 /// Emergency post-overflow compaction: progressive truncation, then drop the
 /// oldest messages. Unlike `compact_messages_with_summary` this never calls
 /// the model — the provider just rejected the prompt for exceeding the
 /// context window, so shrink it cheaply and let the caller retry.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compact_messages_emergency(
     messages: &mut Vec<ConversationMessage>,
     max_tokens: usize,
     estimator: TokenEstimator,
+    events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
+    window_tokens: u64,
 ) {
-    compact_messages_without_drop(messages, max_tokens, estimator);
-    if estimator.estimate(messages) > max_tokens {
-        drop_oldest_messages(messages, max_tokens, estimator);
+    compact_messages_without_drop(messages, max_tokens, estimator, events_tx, window_tokens);
+    let messages_before = messages.len();
+    let tokens_before = estimator.estimate(messages);
+    if estimator.estimate(messages) > max_tokens
+        && drop_oldest_messages(messages, max_tokens, estimator)
+    {
+        emit_compaction_applied(
+            events_tx,
+            CompactionLevel::EmergencyCompaction,
+            messages_before,
+            messages.len(),
+            tokens_before,
+            estimator.estimate(messages),
+            window_tokens,
+            messages,
+        );
     }
 }
 
@@ -194,6 +249,8 @@ fn compact_messages_without_drop(
     messages: &mut [ConversationMessage],
     max_tokens: usize,
     estimator: TokenEstimator,
+    events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
+    window_tokens: u64,
 ) {
     if estimator.estimate(messages) <= max_tokens {
         return;
@@ -203,43 +260,106 @@ fn compact_messages_without_drop(
     let protect_tail = 6.min(len.saturating_sub(1));
     let compactable_end = len - protect_tail;
 
-    for i in 1..compactable_end {
-        let ConversationMessage::ToolResults(results) = &mut messages[i] else {
-            continue;
-        };
-        compact_tool_results(results, 200, "compacted");
-
-        if estimator.estimate(messages) <= max_tokens {
-            return;
+    // Phase 1: truncate bulky tool results in place.
+    {
+        let tokens_before = estimator.estimate(messages);
+        let mut changed = false;
+        for i in 1..compactable_end {
+            let ConversationMessage::ToolResults(results) = &mut messages[i] else {
+                continue;
+            };
+            if compact_tool_results(results, 200, "compacted") {
+                changed = true;
+            }
+            if estimator.estimate(messages) <= max_tokens {
+                break;
+            }
+        }
+        if changed {
+            emit_compaction_applied(
+                events_tx,
+                CompactionLevel::ToolResultsTruncated,
+                len,
+                messages.len(),
+                tokens_before,
+                estimator.estimate(messages),
+                window_tokens,
+                messages,
+            );
         }
     }
-
-    for i in 1..compactable_end {
-        let ConversationMessage::AssistantToolCalls { tool_calls, .. } = &mut messages[i] else {
-            continue;
-        };
-        for call in tool_calls {
-            call.arguments = "{}".to_string();
-        }
-        if estimator.estimate(messages) <= max_tokens {
-            return;
-        }
+    if estimator.estimate(messages) <= max_tokens {
+        return;
     }
 
-    for i in 1..compactable_end {
-        let Some(chat) = messages[i].as_chat_mut() else {
-            continue;
-        };
-        if chat.role != ChatRole::Assistant || chat.content.len() <= 600 {
-            continue;
+    // Phase 2: empty old tool-call arguments.
+    {
+        let tokens_before = estimator.estimate(messages);
+        let mut changed = false;
+        for i in 1..compactable_end {
+            let ConversationMessage::AssistantToolCalls { tool_calls, .. } = &mut messages[i]
+            else {
+                continue;
+            };
+            for call in tool_calls.iter_mut() {
+                if call.arguments != "{}" {
+                    call.arguments = "{}".to_string();
+                    changed = true;
+                }
+            }
+            if estimator.estimate(messages) <= max_tokens {
+                break;
+            }
         }
-        let original_len = chat.content.len();
-        chat.content = format!(
-            "{}\n[compacted — {original_len} chars total]",
-            truncate(&chat.content, 300)
-        );
-        if estimator.estimate(messages) <= max_tokens {
-            return;
+        if changed {
+            emit_compaction_applied(
+                events_tx,
+                CompactionLevel::ToolCallArgumentsCompacted,
+                len,
+                messages.len(),
+                tokens_before,
+                estimator.estimate(messages),
+                window_tokens,
+                messages,
+            );
+        }
+    }
+    if estimator.estimate(messages) <= max_tokens {
+        return;
+    }
+
+    // Phase 2.5: truncate large plain-text assistant messages.
+    {
+        let tokens_before = estimator.estimate(messages);
+        let mut changed = false;
+        for i in 1..compactable_end {
+            let Some(chat) = messages[i].as_chat_mut() else {
+                continue;
+            };
+            if chat.role != ChatRole::Assistant || chat.content.len() <= 600 {
+                continue;
+            }
+            let original_len = chat.content.len();
+            chat.content = format!(
+                "{}\n[compacted — {original_len} chars total]",
+                truncate(&chat.content, 300)
+            );
+            changed = true;
+            if estimator.estimate(messages) <= max_tokens {
+                break;
+            }
+        }
+        if changed {
+            emit_compaction_applied(
+                events_tx,
+                CompactionLevel::AssistantTextTruncated,
+                len,
+                messages.len(),
+                tokens_before,
+                estimator.estimate(messages),
+                window_tokens,
+                messages,
+            );
         }
     }
 }
@@ -248,8 +368,9 @@ fn drop_oldest_messages(
     messages: &mut Vec<ConversationMessage>,
     max_tokens: usize,
     estimator: TokenEstimator,
-) {
+) -> bool {
     let min_keep = 5;
+    let mut changed = false;
     while messages.len() > min_keep && estimator.estimate(messages) > max_tokens {
         let Some(start) = first_compactable_index(messages) else {
             break;
@@ -265,7 +386,9 @@ fn drop_oldest_messages(
             break;
         }
         messages.drain(group);
+        changed = true;
     }
+    changed
 }
 
 pub(crate) fn compact_messages_for_payload(
@@ -347,24 +470,24 @@ fn compact_tool_result_message(message: &mut ConversationMessage, max_content_ch
     let ConversationMessage::ToolResults(results) = message else {
         return;
     };
-    compact_tool_results(results, max_content_chars, "payload compacted");
+    let _ = compact_tool_results(results, max_content_chars, "payload compacted");
 }
 
 fn compact_payload_message(message: &mut ConversationMessage, max_content_chars: usize) {
     match message {
         ConversationMessage::Chat(chat) => {
-            compact_text(&mut chat.content, max_content_chars, "payload compacted")
+            let _ = compact_text(&mut chat.content, max_content_chars, "payload compacted");
         }
         ConversationMessage::AssistantToolCalls { text, .. } => {
             if let Some(text) = text {
-                compact_text(text, max_content_chars, "payload compacted");
+                let _ = compact_text(text, max_content_chars, "payload compacted");
             }
         }
         ConversationMessage::ToolResults(results) => {
-            compact_tool_results(results, max_content_chars, "payload compacted");
+            let _ = compact_tool_results(results, max_content_chars, "payload compacted");
         }
         ConversationMessage::ArtifactAnalysis(analysis) => {
-            compact_text(&mut analysis.text, max_content_chars, "payload compacted");
+            let _ = compact_text(&mut analysis.text, max_content_chars, "payload compacted");
         }
         ConversationMessage::RuntimeContext(_) => {}
     }
@@ -374,25 +497,28 @@ fn compact_tool_results(
     results: &mut [nenjo_models::ToolResultMessage],
     max_content_chars: usize,
     marker: &str,
-) {
+) -> bool {
+    let mut changed = false;
     for result in results {
         for part in result.output.parts_mut() {
             if let ToolOutputPart::Text(text) = part {
-                compact_text(text, max_content_chars, marker);
+                changed |= compact_text(text, max_content_chars, marker);
             }
         }
     }
+    changed
 }
 
-fn compact_text(text: &mut String, max_content_chars: usize, marker: &str) {
+fn compact_text(text: &mut String, max_content_chars: usize, marker: &str) -> bool {
     if text.len() <= max_content_chars {
-        return;
+        return false;
     }
     let original_len = text.len();
     *text = format!(
         "{}\n[{marker} — {original_len} chars total]",
         truncate(text, max_content_chars)
     );
+    true
 }
 
 fn replace_range_with_summary(
@@ -712,11 +838,11 @@ pub(crate) fn truncate_old_tool_arguments(
     max_tokens: usize,
     trigger_percent: u8,
     estimator: TokenEstimator,
-) {
+) -> bool {
     let trigger_percent = trigger_percent.clamp(1, 100) as usize;
     let threshold = max_tokens * trigger_percent / 100;
     if estimator.estimate(messages) < threshold {
-        return;
+        return false;
     }
 
     const PROTECT_TAIL: usize = 12;
@@ -724,15 +850,21 @@ pub(crate) fn truncate_old_tool_arguments(
     let len = messages.len();
     let protect_tail = PROTECT_TAIL.min(len.saturating_sub(1));
     let compactable_end = len - protect_tail;
+    let mut changed = false;
 
     for message in messages[1..compactable_end].iter_mut() {
         let ConversationMessage::AssistantToolCalls { tool_calls, .. } = message else {
             continue;
         };
         for call in tool_calls {
-            call.arguments = truncate_tool_arguments(&call.name, &call.arguments);
+            let compacted = truncate_tool_arguments(&call.name, &call.arguments);
+            if compacted != call.arguments {
+                call.arguments = compacted;
+                changed = true;
+            }
         }
     }
+    changed
 }
 
 fn truncate_tool_arguments(tool_name: &str, arguments: &str) -> String {
@@ -816,8 +948,8 @@ pub(crate) fn truncate(s: &str, max_len: usize) -> String {
 mod tests {
     use super::*;
     use nenjo_models::{
-        ArtifactId, ArtifactInput, ArtifactInputSource, ArtifactRef, ArtifactSize, MediaType,
-        Sha256Digest, ToolCall, ToolResultMessage,
+        ArtifactId, ArtifactInput, ArtifactInputSource, ArtifactRef, ArtifactSize, CompactionLevel,
+        MediaType, Sha256Digest, ToolCall, ToolResultMessage,
     };
     use nenjo_models::{ChatResponse, TokenUsage};
 
@@ -1264,6 +1396,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compact_messages_with_summary_emits_persisted_phase_events() {
+        let mut msgs = build_large_conversation();
+        let tokens_before = estimate_tokens(&msgs);
+        let budget = tokens_before * 3 / 5;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        compact_messages_with_summary(
+            &SummaryProvider,
+            "test-model",
+            0.0,
+            &mut msgs,
+            budget,
+            TokenEstimator::default(),
+            Some(&tx),
+            100_000,
+        )
+        .await
+        .unwrap();
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        let levels: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                TurnEvent::CompactionApplied {
+                    level,
+                    ai_assisted,
+                    messages,
+                    ..
+                } => Some((*level, *ai_assisted, messages.len())),
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            levels
+                .iter()
+                .any(|(level, ai, _)| *level == CompactionLevel::ToolResultsTruncated && !ai),
+            "phase 1 should emit persisted tool-result truncation events: {levels:?}"
+        );
+        for (level, ai, _) in &levels {
+            assert_eq!(*ai, level.ai_assisted());
+        }
+        let first_compacted = events
+            .iter()
+            .find_map(|event| match event {
+                TurnEvent::CompactionApplied { messages, .. } => Some(messages),
+                _ => None,
+            })
+            .expect("at least one compaction event");
+        assert!(matches!(
+            first_compacted.first(),
+            Some(ConversationMessage::Chat(chat))
+                if chat.role == nenjo_models::ChatRole::System
+        ));
+    }
+
+    #[tokio::test]
     async fn compact_messages_with_summary_inserts_summary_marker() {
         let big_user = "Need a full migration plan. ".repeat(220);
         let big_assistant =
@@ -1294,6 +1486,7 @@ mod tests {
             budget,
             TokenEstimator::default(),
             Some(&tx),
+            100_000,
         )
         .await
         .unwrap();
@@ -1317,14 +1510,26 @@ mod tests {
                 ])
         );
 
-        let event = rx.recv().await.expect("message compacted event");
-        match event {
-            TurnEvent::MessageCompacted {
-                messages_before,
-                messages_after,
-            } => assert!(messages_after < messages_before),
-            other => panic!("unexpected event: {other:?}"),
+        let mut compacted = None;
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                TurnEvent::CompactionApplied {
+                    level,
+                    messages_before,
+                    messages_after,
+                    ai_assisted,
+                    ..
+                } => {
+                    compacted = Some((level, ai_assisted, messages_before, messages_after));
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
         }
+        let (level, ai_assisted, messages_before, messages_after) =
+            compacted.expect("a compaction event should be emitted");
+        assert_eq!(level, CompactionLevel::HistorySummarized);
+        assert!(ai_assisted);
+        assert!(messages_after < messages_before);
     }
 
     fn build_conversation_near_limit(_budget: usize) -> Vec<ConversationMessage> {
@@ -1426,7 +1631,7 @@ mod tests {
         let estimator = TokenEstimator::default();
         let budget = estimator.estimate(&msgs) / 3;
 
-        compact_messages_emergency(&mut msgs, budget, estimator);
+        compact_messages_emergency(&mut msgs, budget, estimator, None, 100_000);
 
         assert!(estimator.estimate(&msgs) <= budget);
     }

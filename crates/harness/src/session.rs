@@ -600,6 +600,14 @@ pub fn replay_transcript_history(events: &[SessionTranscriptEvent]) -> Vec<Conve
     let mut history = session_contexts.messages().collect::<Vec<_>>();
 
     for event in events {
+        if let SessionTranscriptEventPayload::HistoryCompacted { messages, .. } = &event.payload {
+            // A compaction level rewrote the history mid-turn; the carried
+            // message list is authoritative from this point on. Replace the
+            // accumulated history wholesale so every level (including
+            // drops and summaries) survives resume.
+            history = messages.clone();
+            continue;
+        }
         let message = match &event.payload {
             SessionTranscriptEventPayload::ConversationMessage { message } => Some(message.clone()),
             SessionTranscriptEventPayload::DomainActivated {
@@ -679,7 +687,8 @@ pub fn session_runtime_events_from_turn_event(
                     | SessionTranscriptEventPayload::DelegationStarted { .. }
                     | SessionTranscriptEventPayload::DelegationCompleted { .. }
                     | SessionTranscriptEventPayload::TurnCompleted { .. }
-                    | SessionTranscriptEventPayload::TurnInterrupted { .. } => context.turn_id,
+                    | SessionTranscriptEventPayload::TurnInterrupted { .. }
+                    | SessionTranscriptEventPayload::HistoryCompacted { .. } => context.turn_id,
                 };
                 SessionRuntimeEvent::Transcript(SessionTranscriptRecord {
                     session_id: context.session_id,
@@ -760,6 +769,24 @@ pub fn transcript_payloads_from_turn_event(
                 message: message.clone(),
             }]
         }
+        nenjo::TurnEvent::CompactionApplied {
+            level,
+            ai_assisted,
+            messages_before,
+            messages_after,
+            estimated_tokens_before,
+            estimated_tokens_after,
+            messages,
+            ..
+        } => vec![SessionTranscriptEventPayload::HistoryCompacted {
+            level: *level,
+            ai_assisted: *ai_assisted,
+            messages_before: *messages_before,
+            messages_after: *messages_after,
+            estimated_tokens_before: *estimated_tokens_before,
+            estimated_tokens_after: *estimated_tokens_after,
+            messages: messages.clone(),
+        }],
         nenjo::TurnEvent::Done { output } => vec![SessionTranscriptEventPayload::TurnCompleted {
             final_output: preview(&output.text),
         }],
@@ -769,8 +796,8 @@ pub fn transcript_payloads_from_turn_event(
         | nenjo::TurnEvent::SubAgentEvent { .. }
         | nenjo::TurnEvent::SubAgentTranscript { .. }
         | nenjo::TurnEvent::AsyncOperationEvent { .. }
-        | nenjo::TurnEvent::AsyncOperationTranscript { .. } => Vec::new(),
-        nenjo::TurnEvent::MessageCompacted { .. }
+        | nenjo::TurnEvent::AsyncOperationTranscript { .. }
+        | nenjo::TurnEvent::ContextUsage { .. }
         | nenjo::TurnEvent::Paused
         | nenjo::TurnEvent::Resumed => Vec::new(),
     }
@@ -987,18 +1014,50 @@ pub fn trace_events_from_turn_event(
         nenjo::TurnEvent::HookActivated { .. }
         | nenjo::TurnEvent::HookStarted { .. }
         | nenjo::TurnEvent::HookCompleted { .. } => Vec::new(),
-        nenjo::TurnEvent::MessageCompacted {
+        nenjo::TurnEvent::CompactionApplied {
+            level,
+            ai_assisted,
             messages_before,
             messages_after,
+            estimated_tokens_before,
+            estimated_tokens_after,
+            percent_used,
+            ..
         } => vec![trace_event(
             context,
-            TracePhase::MessageCompacted,
+            TracePhase::CompactionApplied,
             None,
             None,
             None,
             serde_json::json!({
+                "level": level,
+                "ai_assisted": ai_assisted,
                 "messages_before": messages_before,
                 "messages_after": messages_after,
+                "estimated_tokens_before": estimated_tokens_before,
+                "estimated_tokens_after": estimated_tokens_after,
+                "percent_used": percent_used,
+            }),
+            TraceEventFields::default(),
+        )],
+        nenjo::TurnEvent::ContextUsage {
+            request_id,
+            used_tokens,
+            window_tokens,
+            percent_used,
+            source,
+        } => vec![trace_event(
+            context,
+            TracePhase::ContextUsage,
+            None,
+            None,
+            None,
+            serde_json::json!({
+                "request_id": request_id,
+                "used_tokens": used_tokens,
+                "window_tokens": window_tokens,
+                "percent_used": percent_used,
+                "source": source,
             }),
             TraceEventFields::default(),
         )],
@@ -1136,7 +1195,180 @@ mod tests {
         ArtifactId, ArtifactInput, ArtifactInputSource, ArtifactRef, ArtifactSize, MediaType,
         Sha256Digest, ToolResultMessage,
     };
-    use nenjo_sessions::{SessionTranscriptEvent, SessionTranscriptEventPayload};
+    use nenjo_sessions::{
+        SessionRuntimeEvent, SessionTranscriptEvent, SessionTranscriptEventPayload,
+    };
+
+    #[test]
+    fn replay_honors_history_compacted_rewrite() {
+        let session_id = Uuid::new_v4();
+        let turn_id = Uuid::new_v4();
+        let recorded_at = Utc::now();
+        let events = vec![
+            SessionTranscriptEvent {
+                session_id,
+                seq: 1,
+                recorded_at,
+                turn_id: None,
+                payload: SessionTranscriptEventPayload::ConversationMessage {
+                    message: ConversationMessage::system("sys"),
+                },
+            },
+            SessionTranscriptEvent {
+                session_id,
+                seq: 2,
+                recorded_at,
+                turn_id: Some(turn_id),
+                payload: SessionTranscriptEventPayload::ConversationMessage {
+                    message: ConversationMessage::user("very long user prompt"),
+                },
+            },
+            SessionTranscriptEvent {
+                session_id,
+                seq: 3,
+                recorded_at,
+                turn_id: Some(turn_id),
+                payload: SessionTranscriptEventPayload::HistoryCompacted {
+                    level: nenjo_models::CompactionLevel::ToolResultsTruncated,
+                    ai_assisted: false,
+                    messages_before: 2,
+                    messages_after: 2,
+                    estimated_tokens_before: 500_000,
+                    estimated_tokens_after: 120_000,
+                    messages: vec![
+                        ConversationMessage::system("sys"),
+                        ConversationMessage::user("very long user prompt"),
+                        ConversationMessage::assistant("[history summary]"),
+                    ],
+                },
+            },
+            SessionTranscriptEvent {
+                session_id,
+                seq: 4,
+                recorded_at,
+                turn_id: Some(turn_id),
+                payload: SessionTranscriptEventPayload::ConversationMessage {
+                    message: ConversationMessage::assistant("current answer"),
+                },
+            },
+        ];
+
+        let history = replay_transcript_history(&events);
+
+        assert_eq!(
+            history,
+            vec![
+                ConversationMessage::system("sys"),
+                ConversationMessage::user("very long user prompt"),
+                ConversationMessage::assistant("[history summary]"),
+                ConversationMessage::assistant("current answer"),
+            ]
+        );
+    }
+
+    #[test]
+    fn compaction_applied_produces_history_compacted_transcript_payload() {
+        let session_id = Uuid::new_v4();
+        let turn_id = Uuid::new_v4();
+        let context = TurnEventContext {
+            session_id,
+            turn_id: Some(turn_id),
+            agent_id: None,
+            agent_name: None,
+            recorded_at: Utc::now(),
+        };
+        let messages = vec![
+            ConversationMessage::system("sys"),
+            ConversationMessage::assistant("[history summary]"),
+        ];
+        let event = nenjo::TurnEvent::<String>::CompactionApplied {
+            level: nenjo_models::CompactionLevel::HistorySummarized,
+            ai_assisted: true,
+            messages_before: 30,
+            messages_after: 2,
+            estimated_tokens_before: 400_000,
+            estimated_tokens_after: 12_000,
+            percent_used: 2,
+            messages: messages.clone(),
+        };
+
+        let events = session_runtime_events_from_turn_event(&context, &event);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SessionRuntimeEvent::Trace(trace)
+                    if trace.phase == nenjo_sessions::TracePhase::CompactionApplied
+            )),
+            "compaction should be recorded as a trace event"
+        );
+
+        let mut transcript = None;
+        for event in events {
+            match event {
+                SessionRuntimeEvent::Transcript(record) => transcript = Some(record),
+                SessionRuntimeEvent::Trace(_) => {}
+                other => panic!("unexpected runtime event: {other:?}"),
+            }
+        }
+        let record = transcript.expect("compaction should record a transcript event");
+        assert_eq!(record.turn_id, Some(turn_id));
+        match record.payload {
+            SessionTranscriptEventPayload::HistoryCompacted {
+                level,
+                ai_assisted,
+                messages_before,
+                messages_after,
+                estimated_tokens_before,
+                estimated_tokens_after,
+                messages: carried,
+            } => {
+                assert_eq!(level, nenjo_models::CompactionLevel::HistorySummarized);
+                assert!(ai_assisted);
+                assert_eq!(messages_before, 30);
+                assert_eq!(messages_after, 2);
+                assert_eq!(estimated_tokens_before, 400_000);
+                assert_eq!(estimated_tokens_after, 12_000);
+                assert_eq!(carried, messages);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn context_usage_produces_no_transcript_payload() {
+        let session_id = Uuid::new_v4();
+        let context = TurnEventContext {
+            session_id,
+            turn_id: Some(Uuid::new_v4()),
+            agent_id: None,
+            agent_name: None,
+            recorded_at: Utc::now(),
+        };
+        let event = nenjo::TurnEvent::<String>::ContextUsage {
+            request_id: "req-1".to_string(),
+            used_tokens: 120_000,
+            window_tokens: 524_265,
+            percent_used: 23,
+            source: nenjo_models::ContextUsageSource::Reported,
+        };
+
+        let events = session_runtime_events_from_turn_event(&context, &event);
+
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SessionRuntimeEvent::Transcript(_))),
+            "context usage must not persist transcript payloads"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SessionRuntimeEvent::Trace(trace)
+                    if trace.phase == nenjo_sessions::TracePhase::ContextUsage
+            )),
+            "context usage should be recorded as a trace event"
+        );
+    }
 
     #[test]
     fn replay_transcript_history_surfaces_interruption_to_agent() {

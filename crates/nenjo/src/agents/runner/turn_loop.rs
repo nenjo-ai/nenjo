@@ -21,8 +21,9 @@ use uuid::Uuid;
 use super::chat::ProviderResponseDelivery;
 use super::compaction::{
     TokenEstimator, compact_messages_emergency, compact_messages_for_payload,
-    compact_messages_with_summary, estimate_serialized_bytes, estimate_serialized_messages_bytes,
-    truncate, truncate_old_tool_arguments, truncate_str,
+    compact_messages_with_summary, emit_compaction_applied, estimate_serialized_bytes,
+    estimate_serialized_messages_bytes, percent_used, truncate, truncate_old_tool_arguments,
+    truncate_str,
 };
 use super::tool_calls::{normalize_tool_call_arguments, tool_for_call};
 use super::types::{
@@ -41,6 +42,7 @@ use nenjo_models::{
     ChatMessage, ChatRequest, ConversationMessage, ProviderStreamEvent, ProviderToolTrace,
     ToolOutput, ToolResultMessage,
 };
+use nenjo_models::{CompactionLevel, ContextUsageSource};
 
 /// How a turn is allowed to reach a successful terminal state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -591,6 +593,28 @@ fn compaction_context_budget(
         .max(1)
 }
 
+/// Recognize an input-token overflow rejection, whether it surfaced as an
+/// HTTP 400 (typed [`nenjo_models::ContextOverflowError`]) or as a terminal
+/// Responses-API failure whose message describes the context limit (vLLM
+/// returns `error` payloads of this shape when the rendered prompt plus
+/// reserved output exceeds the window).
+fn is_context_overflow_error(error: &anyhow::Error) -> bool {
+    if error
+        .downcast_ref::<nenjo_models::ContextOverflowError>()
+        .is_some()
+    {
+        return true;
+    }
+    if let Some(termination) = error.downcast_ref::<nenjo_models::ResponseTerminationError>() {
+        let message = termination.message.to_ascii_lowercase();
+        let mentions_limit = message.contains("context length")
+            || message.contains("context window")
+            || message.contains("maximum context");
+        return mentions_limit && message.contains("token");
+    }
+    false
+}
+
 fn sanitize_tool_text_preview(text: &str) -> Option<String> {
     static XML_TAG_RE: OnceLock<Regex> = OnceLock::new();
     let xml_tag_re = XML_TAG_RE.get_or_init(|| {
@@ -741,6 +765,23 @@ where
                             .or(agent.model_manifest.estimated_bytes_per_token),
                     )
                 };
+                let raw_context_window = agent
+                    .model_manifest
+                    .context_window
+                    .filter(|window| *window > 0)
+                    .or_else(|| {
+                        model_provider
+                            .context_window(model)
+                            .and_then(|window| u64::try_from(window).ok())
+                            .filter(|window| *window > 0)
+                    })
+                    .unwrap_or(u64::try_from(DEFAULT_CONTEXT_WINDOW).expect("constant fits in u64"));
+                // Provider tool schemas are part of the rendered prompt but
+                // invisible to the message estimator; count them against the
+                // budget so compaction fires before the server limit.
+                let tool_schema_tokens = tool_payload_bytes
+                    / token_estimator.bytes_per_token.max(1);
+                let effective_budget = context_budget.saturating_sub(tool_schema_tokens).max(1);
                 if agent.runtime.config.compact_context {
                     // Prefer the catalog-derived model context window. It reflects the
                     // exact configured provider model; provider heuristics remain a
@@ -751,12 +792,25 @@ where
                     // arguments available as long as there's headroom, and only starts
                     // reclaiming space when pressure is real — preventing the model
                     // from seeing (and mimicking) truncation markers prematurely.
-                    truncate_old_tool_arguments(
+                    let deferred_before = messages.len();
+                    let deferred_tokens_before = token_estimator.estimate(&messages);
+                    if truncate_old_tool_arguments(
                         &mut messages,
-                        context_budget,
+                        effective_budget,
                         agent.runtime.config.context_compaction_trigger_percent,
                         token_estimator,
-                    );
+                    ) {
+                        emit_compaction_applied(
+                            events_tx.as_ref(),
+                            CompactionLevel::ToolArgumentsDeferred,
+                            deferred_before,
+                            messages.len(),
+                            deferred_tokens_before,
+                            token_estimator.estimate(&messages),
+                            raw_context_window,
+                            &messages,
+                        );
+                    }
                     // Compact conversation if token estimate still exceeds budget
                     // after argument truncation.
                     compact_messages_with_summary(
@@ -764,9 +818,10 @@ where
                         model,
                         temperature,
                         &mut messages,
-                        context_budget,
+                        effective_budget,
                         token_estimator,
                         events_tx.as_ref(),
+                        raw_context_window,
                     )
                     .await?;
                 }
@@ -826,6 +881,8 @@ where
                     .saturating_sub(tool_payload_bytes)
                     .saturating_sub(1024);
                 let payload_bytes_before = estimate_serialized_messages_bytes(&messages);
+                let payload_len_before = messages.len();
+                let payload_tokens_before = token_estimator.estimate(&messages);
                 if compact_messages_for_payload(&mut messages, message_payload_budget) {
                     warn!(
                         agent = agent_name,
@@ -835,6 +892,16 @@ where
                         message_payload_budget,
                         tool_payload_bytes,
                         "Compacted messages to fit model request payload budget"
+                    );
+                    emit_compaction_applied(
+                        events_tx.as_ref(),
+                        CompactionLevel::PayloadCompacted,
+                        payload_len_before,
+                        messages.len(),
+                        payload_tokens_before,
+                        token_estimator.estimate(&messages),
+                        raw_context_window,
+                        &messages,
                     );
                 }
 
@@ -908,6 +975,19 @@ where
                     };
 
                     let model_request_id = Uuid::new_v4().to_string();
+                    let prompt_estimate = token_estimator
+                        .estimate(request_messages)
+                        .saturating_add(tool_schema_tokens);
+                    emit_event(
+                        events_tx.as_ref(),
+                        TurnEvent::ContextUsage {
+                            request_id: model_request_id.clone(),
+                            used_tokens: prompt_estimate,
+                            window_tokens: raw_context_window,
+                            percent_used: percent_used(prompt_estimate, raw_context_window),
+                            source: ContextUsageSource::Estimated,
+                        },
+                    );
                     emit_event(
                         events_tx.as_ref(),
                         TurnEvent::ModelRequestStarted {
@@ -955,11 +1035,7 @@ where
                     match attempt {
                         Ok(response) => break (response, model_request_id),
                         Err(error) => {
-                            if overflow_retried
-                                || error
-                                    .downcast_ref::<nenjo_models::ContextOverflowError>()
-                                    .is_none()
-                            {
+                            if overflow_retried || !is_context_overflow_error(&error) {
                                 return Err(error);
                             }
                             overflow_retried = true;
@@ -969,17 +1045,21 @@ where
                                 request_id = %model_request_id,
                                 "Model request rejected for exceeding the model context window; compacting history and retrying once"
                             );
-                            let emergency_budget = (context_budget / 2).max(1);
+                            let emergency_budget = (effective_budget / 2).max(1);
                             compact_messages_emergency(
                                 &mut messages,
                                 emergency_budget,
                                 token_estimator,
+                                events_tx.as_ref(),
+                                raw_context_window,
                             );
                             if let Some(prepared) = &mut prepared_model_artifacts {
                                 compact_messages_emergency(
                                     &mut prepared.request_messages,
                                     emergency_budget,
                                     token_estimator,
+                                    None,
+                                    raw_context_window,
                                 );
                             }
                         }
@@ -1043,6 +1123,19 @@ where
                     TurnEvent::ModelRequestCompleted {
                         request_id: model_request_id.clone(),
                         parent_call_id: None,
+                    },
+                );
+                // Ground-truth prompt size as counted by the server, so
+                // clients can show how much of the window is gone.
+                let reported_tokens = usize::try_from(response.usage.input_tokens).unwrap_or(usize::MAX);
+                emit_event(
+                    events_tx.as_ref(),
+                    TurnEvent::ContextUsage {
+                        request_id: model_request_id.clone(),
+                        used_tokens: reported_tokens,
+                        window_tokens: raw_context_window,
+                        percent_used: percent_used(reported_tokens, raw_context_window),
+                        source: ContextUsageSource::Reported,
                     },
                 );
 
@@ -1881,6 +1974,35 @@ mod tests {
     struct DeliveryProbe {
         buffered_calls: AtomicUsize,
         streaming_calls: AtomicUsize,
+    }
+
+    #[test]
+    fn overflow_classifier_matches_http_and_responses_terminal_errors() {
+        let overflow = nenjo_models::ContextOverflowError {
+            provider: "vllm".to_string(),
+            detail: "boom".to_string(),
+        };
+        assert!(is_context_overflow_error(&anyhow::Error::new(overflow)));
+
+        let terminal_overflow = nenjo_models::ResponseTerminationError {
+            reason: nenjo_models::ResponseTermination::Failed,
+            response_id: Some("resp_1".to_string()),
+            usage: Default::default(),
+            message: "This server's maximum context length is 524288 tokens, but the rendered prompt has 524590 tokens".to_string(),
+        };
+        assert!(is_context_overflow_error(&anyhow::Error::new(
+            terminal_overflow
+        )));
+
+        let terminal_other = nenjo_models::ResponseTerminationError {
+            reason: nenjo_models::ResponseTermination::Failed,
+            response_id: None,
+            usage: Default::default(),
+            message: "rate limited".to_string(),
+        };
+        assert!(!is_context_overflow_error(&anyhow::Error::new(
+            terminal_other
+        )));
     }
 
     impl DeliveryProbe {

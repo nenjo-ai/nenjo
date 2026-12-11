@@ -178,10 +178,20 @@ pub(crate) fn summarize_turn_event(event: &nenjo::TurnEvent) -> String {
             event.kind(),
             event.summary().len()
         ),
-        nenjo::TurnEvent::MessageCompacted {
+        nenjo::TurnEvent::CompactionApplied {
+            level,
             messages_before,
             messages_after,
-        } => format!("message_compacted({messages_before}->{messages_after})"),
+            ..
+        } => format!("compaction_applied(level={level:?}, {messages_before}->{messages_after})"),
+        nenjo::TurnEvent::ContextUsage {
+            request_id,
+            percent_used,
+            source,
+            ..
+        } => format!(
+            "context_usage(request={request_id}, percent_used={percent_used}, source={source:?})"
+        ),
         nenjo::TurnEvent::TranscriptMessage { message } => match message {
             nenjo_models::ConversationMessage::Chat(chat) => format!(
                 "transcript_message(kind=chat, role={}, content_len={})",

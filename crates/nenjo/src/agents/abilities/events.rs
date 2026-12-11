@@ -55,7 +55,8 @@ fn parent_event(mut event: TurnEvent, call_id: &str) -> Option<TurnEvent> {
             // matching how every other nested event is reparented here.
             parent_operation_id.get_or_insert_with(|| call_id.to_string());
         }
-        TurnEvent::MessageCompacted { .. }
+        TurnEvent::CompactionApplied { .. }
+        | TurnEvent::ContextUsage { .. }
         | TurnEvent::ModelCapacityWaiting { .. }
         | TurnEvent::ModelCapacityAcquired { .. }
         | TurnEvent::AsyncOperationEvent { .. }
@@ -174,7 +175,8 @@ pub(super) async fn bridge_ability_transcript(
         | TurnEvent::SubAgentTranscript { .. }
         | TurnEvent::AsyncOperationEvent { .. }
         | TurnEvent::AsyncOperationTranscript { .. }
-        | TurnEvent::MessageCompacted { .. }
+        | TurnEvent::CompactionApplied { .. }
+        | TurnEvent::ContextUsage { .. }
         | TurnEvent::Paused
         | TurnEvent::Resumed
         | TurnEvent::Done { .. } => {}

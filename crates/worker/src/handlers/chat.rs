@@ -915,7 +915,8 @@ fn bind_chat_response_context(
         | StreamEvent::Done { .. }
         | StreamEvent::DomainEntered { .. }
         | StreamEvent::DomainExited { .. }
-        | StreamEvent::MessageCompacted { .. }
+        | StreamEvent::CompactionApplied { .. }
+        | StreamEvent::ContextUsage { .. }
         | StreamEvent::Paused
         | StreamEvent::Resumed => {}
     }

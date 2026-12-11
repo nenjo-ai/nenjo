@@ -806,10 +806,32 @@ pub enum StreamEvent {
         document_id: Option<Uuid>,
     },
 
-    /// Chat history was compacted via LLM summarization.
-    MessageCompacted {
+    /// A compaction level rewrote the conversation. `level` is the
+    /// snake_case name of the compaction strategy; `ai_assisted` marks
+    /// rewrites produced by the model (visible as an AI-authored event).
+    CompactionApplied {
+        run_id: String,
+        level: String,
+        ai_assisted: bool,
         messages_before: usize,
         messages_after: usize,
+        estimated_tokens_before: usize,
+        estimated_tokens_after: usize,
+        /// Percent of the raw model context window consumed after this pass.
+        percent_used: u8,
+    },
+
+    /// How full the model context window is. Emitted before each provider
+    /// call (estimated) and after it (reported) so clients can show users
+    /// how much of the window is left.
+    ContextUsage {
+        run_id: String,
+        request_id: String,
+        used_tokens: u64,
+        window_tokens: u64,
+        /// Percent of the raw context window consumed (0..=100).
+        percent_used: u8,
+        source: String,
     },
 
     /// Execution was paused (agent will stop before the next LLM call).
@@ -996,10 +1018,26 @@ impl std::fmt::Display for StreamEvent {
             Self::DomainExited { session_id, .. } => {
                 write!(f, "domain_exited(session={session_id})")
             }
-            Self::MessageCompacted {
+            Self::CompactionApplied {
+                run_id,
+                level,
                 messages_before,
                 messages_after,
-            } => write!(f, "message_compacted({messages_before}->{messages_after})"),
+                ..
+            } => write!(
+                f,
+                "compaction_applied(run={run_id}, level={level}, {messages_before}->{messages_after})"
+            ),
+            Self::ContextUsage {
+                run_id,
+                request_id,
+                percent_used,
+                source,
+                ..
+            } => write!(
+                f,
+                "context_usage(run={run_id}, request={request_id}, percent_used={percent_used}, source={source})"
+            ),
             Self::Paused => write!(f, "paused"),
             Self::Resumed => write!(f, "resumed"),
         }

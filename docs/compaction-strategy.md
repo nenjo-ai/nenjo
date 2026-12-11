@@ -14,10 +14,11 @@ The context budget is denominated in estimated tokens. The estimator divides ser
 - a model manifest can override it per model via `estimated_bytes_per_token`
 - `AgentConfig.compaction_bytes_per_token` can override it per `"provider/model"` key from worker/agent config, which takes precedence over the manifest — useful when model manifests are synced from the platform and cannot carry tokenizer-specific fields
 - configured values are clamped to `1..=8`; CJK-heavy tokenizers (e.g. GLM, roughly 3 bytes per token) should use a lower value so estimates stay at or above real tokenizer counts
+- provider tool schemas are part of the rendered prompt but invisible to the message estimator; the turn loop subtracts the serialized tool bytes (divided by the same bytes-per-token divisor) from the context budget before compaction decisions, so tool-heavy prompts compact or fail before the server limit rather than after it
 
 ## Context-Overflow Recovery
 
-If the provider rejects a request because the prompt exceeded the model's maximum context length (HTTP 400 input-token overflow, surfaced as `nenjo_models::ContextOverflowError`), the turn loop does not fail the turn. It runs one emergency compaction pass (`compact_messages_emergency`: truncation phases plus oldest-message dropping, no model summarization call) at half the normal context budget — on both the chat messages and any prepared artifact request messages — and retries the request once. A second overflow failure propagates as a normal turn-loop error.
+If the provider rejects a request because the prompt exceeded the model's maximum context length, the turn loop does not fail the turn. It recognizes the rejection either as an HTTP 400 input-token overflow (typed `nenjo_models::ContextOverflowError`) or as a terminal Responses-API failure (`nenjo_models::ResponseTerminationError`) whose message describes the context limit — the shape vLLM uses when the rendered prompt has no room for a reply. The turn loop then runs one emergency compaction pass (`compact_messages_emergency`: truncation phases plus oldest-message dropping, no model summarization call) at half the normal context budget — on the chat messages and, for the artifact-prepared variant, on the prepared artifact request messages without a persisted transcript rewrite — and retries the request once. A second overflow failure propagates as a normal turn-loop error.
 
 ## Chronological Strategy
 
@@ -93,7 +94,7 @@ The summary is accepted only if:
 - the result fits within the summary character cap
 - the replacement materially reduces the token estimate for the summarized span
 
-If summarization succeeds, the turn loop emits `TurnEvent::MessageCompacted`, which the harness bridges to `StreamEvent::MessageCompacted`.
+If summarization succeeds, the turn loop emits `TurnEvent::CompactionApplied { level: history_summarized, .. }`, which the harness bridges to `SessionTranscriptEventPayload::HistoryCompacted` and `StreamEvent::CompactionApplied`.
 
 ### Phase 4: Drop Oldest Messages as Fallback
 
@@ -135,25 +136,39 @@ Across all phases, the implementation preserves these invariants:
 - payload compaction is only triggered by serialized request size, not by the token heuristic
 - compaction failure never fails the user-facing turn
 
+## Levels and Eventing
+
+Each compaction level emits `TurnEvent::CompactionApplied { level, ai_assisted, messages_before, messages_after, estimated_tokens_before, estimated_tokens_after, percent_used, messages }`. The levels are:
+
+| Level (snake_case in events) | ai_assisted | What it does |
+| --- | --- | --- |
+| `tool_arguments_deferred` | no | pre-step deferred truncation of old tool-call arguments |
+| `tool_results_truncated` | no | phase 1: truncate old tool-result bodies |
+| `tool_call_arguments_compacted` | no | phase 2: empty old tool-call arguments |
+| `assistant_text_truncated` | no | phase 2.5: truncate large plain-text assistant messages |
+| `history_summarized` | yes | phase 3: AI-generated summary replaces the oldest span |
+| `history_dropped` | no | phase 4: destructive drop of the oldest messages |
+| `payload_compacted` | no | payload-guard rewrite before the provider call |
+| `emergency_compaction` | no | post-overflow emergency pass (truncation + drop) |
+
+The harness converts `CompactionApplied` into `SessionTranscriptEventPayload::HistoryCompacted` (recorded on the current turn) and `StreamEvent::CompactionApplied { run_id, level, ai_assisted, messages_before, messages_after, estimated_tokens_before, estimated_tokens_after, percent_used }`. `ai_assisted` marks levels produced by the model; chat clients should surface those as AI-authored events.
+
+`percent_used` is the percent of the raw model context window consumed after the pass, clamped to `0..=100`.
+
+## Context Usage
+
+The turn loop emits `TurnEvent::ContextUsage` twice per provider request:
+
+- before the call (`source: "estimated"`), with the locally estimated rendered-prompt size (message estimate plus tool-schema bytes)
+- after the call (`source: "reported"`), with the server-reported rendered prompt size (`usage.input_tokens`)
+
+The harness converts it into `StreamEvent::ContextUsage { run_id, request_id, used_tokens, window_tokens, percent_used, source }` so chat clients can show users how much of the context window is left.
+
 ## Persistence
 
-The compacted message list becomes `TurnOutput.messages`.
+Every level records `SessionTranscriptEventPayload::HistoryCompacted { level, ai_assisted, messages_before, messages_after, estimated_tokens_before, estimated_tokens_after, messages }` on the transcript. The payload carries the complete rewritten message list, not a delta.
 
-The harness persists that array to the session content store, so summarized history is durable and will be visible on future resumed turns.
-
-This means the persisted transcript may contain synthetic summary messages instead of the fully expanded older span.
-
-## Eventing
-
-When phase 3 succeeds, the turn loop emits:
-
-- `TurnEvent::MessageCompacted { messages_before, messages_after }`
-
-The harness converts that to:
-
-- `StreamEvent::MessageCompacted { messages_before, messages_after }`
-
-The current event does not distinguish between compaction strategies. It is specifically emitted for summary replacement in the current implementation.
+Transcript replay (`replay_transcript_history`) initializes history from the session and per-turn runtime contexts, then folds events in order. On `HistoryCompacted` it replaces the accumulated history wholesale with the carried message list; later events append to the rewritten history as usual. Every level therefore persists, so resuming a session sees the compacted state instead of re-expanding the full pre-compaction span.
 
 ## Failure Behavior
 
