@@ -646,7 +646,8 @@ where
         | TurnEvent::HookCompleted { .. }
         | TurnEvent::SubAgentEvent { .. }
         | TurnEvent::SubAgentTranscript { .. }
-        | TurnEvent::MessageCompacted { .. }
+        | TurnEvent::CompactionApplied { .. }
+        | TurnEvent::ContextUsage { .. }
         | TurnEvent::Paused
         | TurnEvent::Resumed
         | TurnEvent::Done { .. } => {
@@ -782,7 +783,8 @@ async fn bridge_delegation_transcript(
         | TurnEvent::SubAgentTranscript { .. }
         | TurnEvent::AsyncOperationEvent { .. }
         | TurnEvent::AsyncOperationTranscript { .. }
-        | TurnEvent::MessageCompacted { .. }
+        | TurnEvent::CompactionApplied { .. }
+        | TurnEvent::ContextUsage { .. }
         | TurnEvent::Paused
         | TurnEvent::Resumed
         | TurnEvent::Done { .. } => {}

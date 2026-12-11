@@ -632,7 +632,8 @@ async fn bridge_transcript<P: ProviderRuntime>(child: &ChildRuntimeHandle<P>, ev
         | TurnEvent::SubAgentTranscript { .. }
         | TurnEvent::AsyncOperationEvent { .. }
         | TurnEvent::AsyncOperationTranscript { .. }
-        | TurnEvent::MessageCompacted { .. }
+        | TurnEvent::CompactionApplied { .. }
+        | TurnEvent::ContextUsage { .. }
         | TurnEvent::Paused
         | TurnEvent::Resumed
         | TurnEvent::Done { .. } => {}

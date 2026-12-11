@@ -371,6 +371,23 @@ fn transcript_event_row(event: &SessionTranscriptEvent) -> serde_json::Value {
             "type": "turn_completed",
             "final_output": bounded(final_output, EVENT_PREVIEW_MAX_CHARS),
         }),
+        SessionTranscriptEventPayload::HistoryCompacted {
+            level,
+            ai_assisted,
+            messages_before,
+            messages_after,
+            estimated_tokens_before,
+            estimated_tokens_after,
+            ..
+        } => json!({
+            "type": "history_compacted",
+            "level": level,
+            "ai_assisted": ai_assisted,
+            "messages_before": messages_before,
+            "messages_after": messages_after,
+            "estimated_tokens_before": estimated_tokens_before,
+            "estimated_tokens_after": estimated_tokens_after,
+        }),
         SessionTranscriptEventPayload::TurnInterrupted { reason } => {
             json!({ "type": "turn_interrupted", "reason": reason })
         }

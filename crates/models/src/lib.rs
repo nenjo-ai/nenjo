@@ -13,6 +13,7 @@ pub mod anthropic;
 pub mod artifact_input;
 mod audio_data_uri;
 pub mod capabilities;
+pub mod compaction;
 pub mod compatible;
 pub mod gemini;
 pub mod native;
@@ -33,6 +34,8 @@ pub mod vllm;
 pub mod xai;
 
 // Re-export core types at crate root.
+pub use compaction::{CompactionLevel, ContextUsageSource};
+
 pub use artifact_input::{
     ArtifactInputTransport, PreparedArtifact, PreparedArtifactError, PreparedArtifactInputs,
 };

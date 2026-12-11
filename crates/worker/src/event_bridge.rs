@@ -11,6 +11,20 @@ use uuid::Uuid;
 
 use nenjo_harness::preview::{PREVIEW_MAX_CHARS, summarize_preview, truncate_preview};
 
+fn compaction_level_name(level: &nenjo_models::CompactionLevel) -> String {
+    serde_json::to_value(level)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+fn context_usage_source_name(source: &nenjo_models::ContextUsageSource) -> String {
+    serde_json::to_value(source)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
 fn event_text_preview(value: &str) -> String {
     truncate_preview(value, PREVIEW_MAX_CHARS)
 }
@@ -391,12 +405,38 @@ pub fn turn_event_to_stream_events(
             payload: None,
             encrypted_payload: None,
         }],
-        nenjo::TurnEvent::MessageCompacted {
+        nenjo::TurnEvent::CompactionApplied {
+            level,
+            ai_assisted,
             messages_before,
             messages_after,
-        } => vec![StreamEvent::MessageCompacted {
+            estimated_tokens_before,
+            estimated_tokens_after,
+            percent_used,
+            ..
+        } => vec![StreamEvent::CompactionApplied {
+            run_id: run_id.to_string(),
+            level: compaction_level_name(level),
+            ai_assisted: *ai_assisted,
             messages_before: *messages_before,
             messages_after: *messages_after,
+            estimated_tokens_before: *estimated_tokens_before,
+            estimated_tokens_after: *estimated_tokens_after,
+            percent_used: *percent_used,
+        }],
+        nenjo::TurnEvent::ContextUsage {
+            request_id,
+            used_tokens,
+            window_tokens,
+            percent_used,
+            source,
+        } => vec![StreamEvent::ContextUsage {
+            run_id: run_id.to_string(),
+            request_id: request_id.clone(),
+            used_tokens: u64::try_from(*used_tokens).unwrap_or(u64::MAX),
+            window_tokens: *window_tokens,
+            percent_used: *percent_used,
+            source: context_usage_source_name(source),
         }],
         nenjo::TurnEvent::TranscriptMessage { .. } => Vec::new(),
         nenjo::TurnEvent::Paused => vec![StreamEvent::Paused],
@@ -600,10 +640,22 @@ pub fn summarize_turn_event(event: &nenjo::TurnEvent) -> String {
             event.kind(),
             event.summary().len()
         ),
-        nenjo::TurnEvent::MessageCompacted {
+        nenjo::TurnEvent::CompactionApplied {
+            level,
             messages_before,
             messages_after,
-        } => format!("message_compacted({messages_before}->{messages_after})"),
+            ..
+        } => format!(
+            "compaction_applied(level={level:?}, {messages_before}->{messages_after})"
+        ),
+        nenjo::TurnEvent::ContextUsage {
+            request_id,
+            percent_used,
+            source,
+            ..
+        } => format!(
+            "context_usage(request={request_id}, percent_used={percent_used}, source={source:?})"
+        ),
         nenjo::TurnEvent::TranscriptMessage { message } => match message {
             nenjo_models::ConversationMessage::Chat(chat) => format!(
                 "transcript_message(kind=chat, role={}, content_len={})",
@@ -836,10 +888,24 @@ pub fn summarize_stream_event(event: &StreamEvent) -> String {
                 .map(|id| id.to_string())
                 .unwrap_or_else(|| "-".to_string())
         ),
-        StreamEvent::MessageCompacted {
+        StreamEvent::CompactionApplied {
+            run_id,
+            level,
             messages_before,
             messages_after,
-        } => format!("message_compacted({messages_before}->{messages_after})"),
+            ..
+        } => format!(
+            "compaction_applied(run={run_id}, level={level}, {messages_before}->{messages_after})"
+        ),
+        StreamEvent::ContextUsage {
+            run_id,
+            request_id,
+            percent_used,
+            source,
+            ..
+        } => format!(
+            "context_usage(run={run_id}, request={request_id}, percent_used={percent_used}, source={source})"
+        ),
         StreamEvent::Paused => "paused".to_string(),
         StreamEvent::Resumed => "resumed".to_string(),
     }
@@ -1296,7 +1362,8 @@ pub fn turn_event_to_workflow_step_response(
         nenjo::TurnEvent::SubAgentTranscript { .. } => None,
         nenjo::TurnEvent::AsyncOperationTranscript { .. } => None,
         nenjo::TurnEvent::TranscriptMessage { .. } => None,
-        nenjo::TurnEvent::MessageCompacted { .. } => None,
+        nenjo::TurnEvent::CompactionApplied { .. }
+        | nenjo::TurnEvent::ContextUsage { .. } => None,
         nenjo::TurnEvent::Paused | nenjo::TurnEvent::Resumed => None,
     }
 }

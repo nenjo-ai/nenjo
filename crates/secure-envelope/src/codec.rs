@@ -311,7 +311,8 @@ impl SecureEnvelopeCodec {
             | StreamEvent::ProgressUpdate { .. }
             | StreamEvent::DomainEntered { .. }
             | StreamEvent::DomainExited { .. }
-            | StreamEvent::MessageCompacted { .. }
+            | StreamEvent::CompactionApplied { .. }
+            | StreamEvent::ContextUsage { .. }
             | StreamEvent::Paused
             | StreamEvent::Resumed => false,
         }

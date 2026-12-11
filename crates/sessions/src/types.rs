@@ -182,6 +182,19 @@ pub enum SessionTranscriptEventPayload {
     TurnInterrupted {
         reason: String,
     },
+    /// A compaction level rewrote the conversation. Replay replaces the
+    /// accumulated history with `messages`; the event exists so persisted
+    /// transcripts reflect every compaction the turn loop applied. The
+    /// message list is the complete rewritten history, not a delta.
+    HistoryCompacted {
+        level: nenjo_models::CompactionLevel,
+        ai_assisted: bool,
+        messages_before: usize,
+        messages_after: usize,
+        estimated_tokens_before: usize,
+        estimated_tokens_after: usize,
+        messages: Vec<nenjo_models::ConversationMessage>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::tools::ToolResult;
-use nenjo_models::{ArtifactInput, ConversationMessage};
+use nenjo_models::{ArtifactInput, CompactionLevel, ContextUsageSource, ConversationMessage};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, mpsc};
 use uuid::Uuid;
@@ -232,10 +232,31 @@ pub enum TurnEvent<Delta = String> {
         label: String,
         event: AsyncOperationTranscriptEvent,
     },
-    /// Older history was compacted into a summary.
-    MessageCompacted {
+    /// A compaction level rewrote the conversation. The persisted
+    /// transcript records `messages` so replayed history reflects the
+    /// compaction; see `SessionTranscriptEventPayload::HistoryCompacted`.
+    CompactionApplied {
+        level: CompactionLevel,
+        ai_assisted: bool,
         messages_before: usize,
         messages_after: usize,
+        estimated_tokens_before: usize,
+        estimated_tokens_after: usize,
+        /// Percent of the model context window consumed after compaction.
+        percent_used: u8,
+        /// The complete rewritten history at the moment of compaction.
+        messages: Vec<ConversationMessage>,
+    },
+    /// How full the model context window is. Emitted before the provider
+    /// call (estimated) and after it (reported) so chat clients can show
+    /// users how much of the window is left.
+    ContextUsage {
+        request_id: String,
+        used_tokens: usize,
+        window_tokens: u64,
+        /// Percent of the raw context window consumed (0..=100).
+        percent_used: u8,
+        source: ContextUsageSource,
     },
     /// A transcript message was durably relevant to future turns.
     TranscriptMessage { message: ConversationMessage },
@@ -472,12 +493,37 @@ impl<Delta> TurnEvent<Delta> {
                 label,
                 event,
             },
-            Self::MessageCompacted {
+            Self::CompactionApplied {
+                level,
+                ai_assisted,
                 messages_before,
                 messages_after,
-            } => TurnEvent::MessageCompacted {
+                estimated_tokens_before,
+                estimated_tokens_after,
+                percent_used,
+                messages,
+            } => TurnEvent::CompactionApplied {
+                level,
+                ai_assisted,
                 messages_before,
                 messages_after,
+                estimated_tokens_before,
+                estimated_tokens_after,
+                percent_used,
+                messages,
+            },
+            Self::ContextUsage {
+                request_id,
+                used_tokens,
+                window_tokens,
+                percent_used,
+                source,
+            } => TurnEvent::ContextUsage {
+                request_id,
+                used_tokens,
+                window_tokens,
+                percent_used,
+                source,
             },
             Self::TranscriptMessage { message } => TurnEvent::TranscriptMessage { message },
             Self::Paused => TurnEvent::Paused,
