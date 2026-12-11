@@ -1195,7 +1195,7 @@ mod tests {
         ArtifactId, ArtifactInput, ArtifactInputSource, ArtifactRef, ArtifactSize, MediaType,
         Sha256Digest, ToolResultMessage,
     };
-    use nenjo_sessions::{SessionTranscriptEvent, SessionTranscriptEventPayload};
+    use nenjo_sessions::{SessionRuntimeEvent, SessionTranscriptEvent, SessionTranscriptEventPayload};
 
     #[test]
     fn replay_honors_history_compacted_rewrite() {
@@ -1261,6 +1261,110 @@ mod tests {
                 ConversationMessage::assistant("[history summary]"),
                 ConversationMessage::assistant("current answer"),
             ]
+        );
+    }
+
+    #[test]
+    fn compaction_applied_produces_history_compacted_transcript_payload() {
+        let session_id = Uuid::new_v4();
+        let turn_id = Uuid::new_v4();
+        let context = TurnEventContext {
+            session_id,
+            turn_id: Some(turn_id),
+            agent_id: None,
+            agent_name: None,
+            recorded_at: Utc::now(),
+        };
+        let messages = vec![
+            ConversationMessage::system("sys"),
+            ConversationMessage::assistant("[history summary]"),
+        ];
+        let event = nenjo::TurnEvent::<String>::CompactionApplied {
+            level: nenjo_models::CompactionLevel::HistorySummarized,
+            ai_assisted: true,
+            messages_before: 30,
+            messages_after: 2,
+            estimated_tokens_before: 400_000,
+            estimated_tokens_after: 12_000,
+            percent_used: 2,
+            messages: messages.clone(),
+        };
+
+        let events = session_runtime_events_from_turn_event(&context, &event);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SessionRuntimeEvent::Trace(trace)
+                    if trace.phase == nenjo_sessions::TracePhase::CompactionApplied
+            )),
+            "compaction should be recorded as a trace event"
+        );
+
+        let mut transcript = None;
+        for event in events {
+            match event {
+                SessionRuntimeEvent::Transcript(record) => transcript = Some(record),
+                SessionRuntimeEvent::Trace(_) => {}
+                other => panic!("unexpected runtime event: {other:?}"),
+            }
+        }
+        let record = transcript.expect("compaction should record a transcript event");
+        assert_eq!(record.turn_id, Some(turn_id));
+        match record.payload {
+            SessionTranscriptEventPayload::HistoryCompacted {
+                level,
+                ai_assisted,
+                messages_before,
+                messages_after,
+                estimated_tokens_before,
+                estimated_tokens_after,
+                messages: carried,
+            } => {
+                assert_eq!(level, nenjo_models::CompactionLevel::HistorySummarized);
+                assert!(ai_assisted);
+                assert_eq!(messages_before, 30);
+                assert_eq!(messages_after, 2);
+                assert_eq!(estimated_tokens_before, 400_000);
+                assert_eq!(estimated_tokens_after, 12_000);
+                assert_eq!(carried, messages);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn context_usage_produces_no_transcript_payload() {
+        let session_id = Uuid::new_v4();
+        let context = TurnEventContext {
+            session_id,
+            turn_id: Some(Uuid::new_v4()),
+            agent_id: None,
+            agent_name: None,
+            recorded_at: Utc::now(),
+        };
+        let event = nenjo::TurnEvent::<String>::ContextUsage {
+            request_id: "req-1".to_string(),
+            used_tokens: 120_000,
+            window_tokens: 524_265,
+            percent_used: 23,
+            source: nenjo_models::ContextUsageSource::Reported,
+        };
+
+        let events = session_runtime_events_from_turn_event(&context, &event);
+
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SessionRuntimeEvent::Transcript(_))),
+            "context usage must not persist transcript payloads"
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SessionRuntimeEvent::Trace(trace)
+                    if trace.phase == nenjo_sessions::TracePhase::ContextUsage
+            )),
+            "context usage should be recorded as a trace event"
         );
     }
 

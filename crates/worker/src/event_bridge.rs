@@ -1714,6 +1714,80 @@ mod tests {
     }
 
     #[test]
+    fn compaction_and_context_usage_events_reach_stream_events() {
+        let session_id = Uuid::new_v4();
+        let message = nenjo_models::ConversationMessage::system("sys");
+        let compacted = turn_event_to_stream_events(
+            &nenjo::TurnEvent::CompactionApplied {
+                level: nenjo_models::CompactionLevel::HistorySummarized,
+                ai_assisted: true,
+                messages_before: 30,
+                messages_after: 12,
+                estimated_tokens_before: 400_000,
+                estimated_tokens_after: 120_000,
+                percent_used: 23,
+                messages: vec![message],
+            },
+            "agent",
+            "run-1",
+            session_id,
+        );
+        match compacted.as_slice() {
+            [StreamEvent::CompactionApplied {
+                run_id,
+                level,
+                ai_assisted,
+                messages_before,
+                messages_after,
+                estimated_tokens_before,
+                estimated_tokens_after,
+                percent_used,
+            }] => {
+                assert_eq!(run_id, "run-1");
+                assert_eq!(level, "history_summarized");
+                assert!(ai_assisted);
+                assert_eq!(*messages_before, 30);
+                assert_eq!(*messages_after, 12);
+                assert_eq!(*estimated_tokens_before, 400_000);
+                assert_eq!(*estimated_tokens_after, 120_000);
+                assert_eq!(*percent_used, 23);
+            }
+            other => panic!("unexpected compaction stream events: {other:?}"),
+        }
+
+        let context = turn_event_to_stream_events(
+            &nenjo::TurnEvent::ContextUsage {
+                request_id: "req-1".to_string(),
+                used_tokens: 400_000,
+                window_tokens: 524_265,
+                percent_used: 76,
+                source: nenjo_models::ContextUsageSource::Reported,
+            },
+            "agent",
+            "run-1",
+            session_id,
+        );
+        match context.as_slice() {
+            [StreamEvent::ContextUsage {
+                run_id,
+                request_id,
+                used_tokens,
+                window_tokens,
+                percent_used,
+                source,
+            }] => {
+                assert_eq!(run_id, "run-1");
+                assert_eq!(request_id, "req-1");
+                assert_eq!(*used_tokens, 400_000);
+                assert_eq!(*window_tokens, 524_265);
+                assert_eq!(*percent_used, 76);
+                assert_eq!(source, "reported");
+            }
+            other => panic!("unexpected context usage stream events: {other:?}"),
+        }
+    }
+
+    #[test]
     fn provider_tool_metadata_is_included_in_stream_tool_events() {
         let metadata = serde_json::json!({
             "tool_origin": "provider",

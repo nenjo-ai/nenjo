@@ -1392,6 +1392,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compact_messages_with_summary_emits_persisted_phase_events() {
+        let mut msgs = build_large_conversation();
+        let tokens_before = estimate_tokens(&msgs);
+        let budget = tokens_before * 3 / 5;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        compact_messages_with_summary(
+            &SummaryProvider,
+            "test-model",
+            0.0,
+            &mut msgs,
+            budget,
+            TokenEstimator::default(),
+            Some(&tx),
+            100_000,
+        )
+        .await
+        .unwrap();
+
+        let mut events = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            events.push(event);
+        }
+        let levels: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                TurnEvent::CompactionApplied { level, ai_assisted, messages, .. } =>
+                    Some((*level, *ai_assisted, messages.len())),
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            levels.iter().any(|(level, ai, _)| *level == CompactionLevel::ToolResultsTruncated
+                && !ai),
+            "phase 1 should emit persisted tool-result truncation events: {levels:?}"
+        );
+        for (level, ai, _) in &levels {
+            assert_eq!(*ai, level.ai_assisted());
+        }
+        let first_compacted = events
+            .iter()
+            .find_map(|event| match event {
+                TurnEvent::CompactionApplied { messages, .. } => Some(messages),
+                _ => None,
+            })
+            .expect("at least one compaction event");
+        assert!(matches!(
+            first_compacted.first(),
+            Some(ConversationMessage::Chat(chat))
+                if chat.role == nenjo_models::ChatRole::System
+        ));
+    }
+
+    #[tokio::test]
     async fn compact_messages_with_summary_inserts_summary_marker() {
         let big_user = "Need a full migration plan. ".repeat(220);
         let big_assistant =

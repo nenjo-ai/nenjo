@@ -1976,6 +1976,31 @@ mod tests {
         streaming_calls: AtomicUsize,
     }
 
+    #[test]
+    fn overflow_classifier_matches_http_and_responses_terminal_errors() {
+        let overflow = nenjo_models::ContextOverflowError {
+            provider: "vllm".to_string(),
+            detail: "boom".to_string(),
+        };
+        assert!(is_context_overflow_error(&anyhow::Error::new(overflow)));
+
+        let terminal_overflow = nenjo_models::ResponseTerminationError {
+            reason: nenjo_models::ResponseTermination::Failed,
+            response_id: Some("resp_1".to_string()),
+            usage: Default::default(),
+            message: "This server's maximum context length is 524288 tokens, but the rendered prompt has 524590 tokens".to_string(),
+        };
+        assert!(is_context_overflow_error(&anyhow::Error::new(terminal_overflow)));
+
+        let terminal_other = nenjo_models::ResponseTerminationError {
+            reason: nenjo_models::ResponseTermination::Failed,
+            response_id: None,
+            usage: Default::default(),
+            message: "rate limited".to_string(),
+        };
+        assert!(!is_context_overflow_error(&anyhow::Error::new(terminal_other)));
+    }
+
     impl DeliveryProbe {
         fn new() -> Self {
             Self {
