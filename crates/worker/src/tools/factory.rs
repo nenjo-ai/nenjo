@@ -39,9 +39,9 @@ use super::script::package::resolve_script_tools;
 use super::script::{ScriptHarnessContext, script_dispatchable};
 use super::{
     AutonomyLevel, FileDeleteTool, FileEditTool, FileReadTool, FileWriteTool, HttpRequestTool,
-    ListInstalledSkillsTool, NativeMediaTool, RepoStatusTool, RuntimeAdapter, ScriptTool,
-    SearchTool, SecurityPolicy, ShellTool, SkillMcpTool, Tool, UseSkillTool, WebFetchTool,
-    WebSearchTool,
+    ListInstalledSkillsTool, NativeMediaTool, ReadPdfPagesTool, RepoStatusTool, RuntimeAdapter,
+    ScriptTool, SearchTool, SecurityPolicy, ShellTool, SkillMcpTool, Tool, UseSkillTool,
+    WebFetchTool, WebSearchTool,
 };
 use crate::bootstrap::load_cached_script_tools;
 use nenjo_tool_api::ToolOrigin;
@@ -372,7 +372,17 @@ where
                     materializer: Arc::clone(materializer),
                 },
             );
+        let pdf_pages_backend = artifact_backend.clone();
         add_artifact_tools(&mut tools, artifact_backend, &policy);
+        if policy.can_read_resource(ScopeResource::Artifacts)
+            && !tools.iter().any(|tool| tool.name() == "read_pdf_pages")
+            && let Some(backend) = pdf_pages_backend
+        {
+            tools.push(Arc::new(ReadPdfPagesTool::new(
+                backend,
+                self.config.pdf.clone(),
+            )));
+        }
         if policy.can_read_resource(ScopeResource::Tasks) {
             tools.push(Arc::new(WatchExecutionRunTool::new(
                 self.local_execution_watcher.clone(),

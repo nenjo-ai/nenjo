@@ -25,6 +25,7 @@ use super::compaction::{
     estimate_serialized_messages_bytes, percent_used, truncate, truncate_old_tool_arguments,
     truncate_str,
 };
+use super::context_budget;
 use super::tool_calls::{normalize_tool_call_arguments, tool_for_call};
 use super::types::{
     ToolCall, TurnEvent, TurnInputReceiver, TurnLoopConfig, TurnLoopError, TurnOutput,
@@ -904,6 +905,18 @@ where
                         &messages,
                     );
                 }
+
+                let budget_used_tokens = token_estimator
+                    .estimate(&messages)
+                    .saturating_add(tool_schema_tokens);
+                context_budget::append_context_budget(
+                    &mut messages,
+                    context_budget::render_context_budget(
+                        raw_context_window,
+                        agent.runtime.config.context_compaction_trigger_percent,
+                        budget_used_tokens,
+                    ),
+                );
 
                 let artifact_input_preparer = agent
                     .runtime

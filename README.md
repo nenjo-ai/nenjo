@@ -453,6 +453,17 @@ the worker sends pages in bounded batches to the agent's assigned
 `analyze_image` model. A text-only model can still use a PDF with embedded text;
 an image-only/scanned PDF requires one of those image-capable routes.
 
+A PDF whose page count exceeds the configured inline limit no longer fails the
+request: the worker attaches nothing and instructs the agent to inspect the
+document in chunks via the `read_pdf_pages` tool (at most 8 pages per call,
+page-cited text or page-render image view). The agent is expected to iterate
+over pages, write per-chunk notes to a workspace file or `save_memory`, and
+publish a large final report as an artifact (for example via `upload_artifact`)
+rather than replying inline. Each model request also carries a control message
+reporting window tokens, the compaction trigger percent, and the estimated
+usage; it is refreshed per call so the agent can record progress before
+compaction replaces older detail with summaries.
+
 PDF plaintext and rendered pages remain ephemeral request inputs. Durable
 conversation history retains the immutable source artifact reference, and a
 worker-process cache reuses deterministic derivatives for the same revision.

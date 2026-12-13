@@ -1893,7 +1893,7 @@ mod tests {
         let requests = model_requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
         let messages = &requests[0];
-        assert_eq!(messages.len(), 5);
+        assert_eq!(messages.len(), 6);
         assert!(messages[0].is_role(nenjo_models::ChatRole::System));
         for (index, scope, authority) in [
             (
@@ -1923,6 +1923,14 @@ mod tests {
             ConversationMessage::RuntimeContext(context)
                 if context.content().contains("<agent slug=\"coder\" name=\"Coder\"/>")
                     && !context.content().contains("model")
+        ));
+        assert!(matches!(
+            &messages[5],
+            ConversationMessage::RuntimeContext(context)
+                if context.scope() == RuntimeContextScope::Turn
+                    && context.authority() == RuntimeContextAuthority::Control
+                    && context.content().contains("<context-budget")
+                    && context.content().contains("nenjo.context-budget/v1")
         ));
         assert!(matches!(
             &messages[4],

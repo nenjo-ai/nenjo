@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add the `read_pdf_pages` worker tool: bounded, page-cited reads of large PDF artifacts in chunks of at most 8 pages per call, with a `text` view (embedded text, no image route required) and an `image` view (page renders as typed model inputs).
+- Inject a static `<context-budget>` guidance fragment once per session epoch as part of the session-control context (byte-stable for prompt caching). Each LLM call appends a compact `<context-budget>` control message (`scope="turn-usage"`) reporting window tokens, the configured compaction trigger percent, and estimated usage percent. Agents are instructed to persist progress to a workspace file or memory before compaction replaces older detail with summaries.
+- `read_artifact` on a PDF now steers toward `read_pdf_pages`: the `view='text'` error names the paginated tool, and the `view='automatic'` attachment text for PDF artifacts appends one line pointing to it.
+
+### Changed
+
+- A current-turn PDF whose page count exceeds the configured inline limit no longer fails the request: the worker attaches nothing and instructs the agent to iterate with `read_pdf_pages`, write page-cited per-chunk notes to a workspace file or `save_memory`, and upload a large final report as an artifact instead of replying inline.
+
 ## [0.45.0](https://github.com/nenjo-ai/nenjo/compare/v0.44.0...v0.45.0) - 2026-12-11
 
 ### Added

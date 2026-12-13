@@ -20,6 +20,9 @@ use crate::config::PdfConfig;
 
 const MAX_PDF_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EXTRACTED_TEXT_BYTES: usize = 256 * 1024;
+/// Per-page text budget for on-demand page-range reads. Whole-document
+/// derivation keeps the aggregate `MAX_EXTRACTED_TEXT_BYTES` rule instead.
+const MAX_EXTRACTED_PAGE_BYTES: usize = 16 * 1024;
 const MAX_RENDERED_PAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DERIVATIVE_CACHE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_DERIVATIVE_CACHE_ENTRIES: usize = 16;
@@ -97,6 +100,20 @@ pub struct RenderedPdfPage {
 pub struct PdfDocumentDerivatives {
     pub text_pages: Vec<PdfPageText>,
     pub rendered_pages: Vec<RenderedPdfPage>,
+}
+
+/// Text extracted from one page range of a PDF, validated against the document.
+#[derive(Debug, Clone)]
+pub struct PdfPageTextChunk {
+    pub pages: Vec<PdfPageText>,
+    pub page_count: usize,
+}
+
+/// PNG renders of one page range of a PDF, validated against the document.
+#[derive(Debug, Clone)]
+pub struct PdfPageRenderChunk {
+    pub pages: Vec<RenderedPdfPage>,
+    pub page_count: usize,
 }
 
 /// In-memory derivative cache scoped to one worker process.
@@ -255,6 +272,14 @@ pub enum PdfDerivationError {
     Empty,
     #[error("PDF has {actual} pages; configured maximum is {maximum}")]
     TooManyPages { actual: usize, maximum: usize },
+    #[error(
+        "requested PDF pages {start}-{end} are out of bounds; the PDF has {page_count} page(s)"
+    )]
+    PageRangeOutOfBounds {
+        start: usize,
+        end: usize,
+        page_count: usize,
+    },
     #[error("PDF rendered pixel budget exceeds configured maximum of {maximum}")]
     PixelBudgetExceeded { maximum: u64 },
     #[error("rendered PDF page {page} has {actual} bytes; per-page maximum is {maximum}")]
@@ -323,7 +348,7 @@ async fn derive_pdf_with_pool(
     })
 }
 
-async fn pdf_page_count(bytes: Arc<[u8]>) -> Result<usize, PdfDerivationError> {
+pub(crate) async fn pdf_page_count(bytes: Arc<[u8]>) -> Result<usize, PdfDerivationError> {
     tokio::task::spawn_blocking(move || {
         let pdf = load_pdf(bytes.as_ref())?;
         Ok(pdf.pages().len())
@@ -339,31 +364,24 @@ fn load_pdf(bytes: &[u8]) -> Result<Pdf, PdfDerivationError> {
     })
 }
 
-/// Extracts per-page text with Pdfium. Extraction is best-effort: any failure
-/// (library unavailable, malformed fonts, panic inside the library glue) degrades
-/// to empty page text while the rendered page images remain available to the model.
-fn extract_page_text(bytes: &[u8], page_count: usize) -> Vec<PdfPageText> {
-    let fallback = |reason: &str, details: String| {
-        tracing::warn!(
-            %details,
-            page_count,
-            "PDF text extraction failed ({reason}); continuing with rendered pages only"
-        );
-        (0..page_count)
-            .map(|index| PdfPageText {
-                page: PdfPageNumber::from_index(index),
-                text: String::new(),
-            })
-            .collect::<Vec<_>>()
-    };
+fn empty_page_text(index: usize) -> PdfPageText {
+    PdfPageText {
+        page: PdfPageNumber::from_index(index),
+        text: String::new(),
+    }
+}
 
-    let extracted = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+/// Best-effort text collection for the given zero-based page indices. Any
+/// failure (pdfium missing, load error, panic, per-page error) degrades to
+/// empty text for the affected indices rather than dropping the document.
+fn collect_page_texts(bytes: &[u8], indices: &[usize]) -> Vec<PdfPageText> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let pdfium = pdfium_instance().ok_or_else(|| "pdfium library unavailable".to_string())?;
         let document = pdfium
             .load_pdf_from_byte_vec(bytes.to_vec(), None)
             .map_err(|error| error.to_string())?;
-        let mut pages = Vec::with_capacity(page_count);
-        for index in 0..page_count {
+        let mut pages = Vec::with_capacity(indices.len());
+        for &index in indices {
             let text = match document.pages().get(index as PdfPageIndex) {
                 Ok(page) => match page.text() {
                     Ok(text) => text.all(),
@@ -379,22 +397,70 @@ fn extract_page_text(bytes: &[u8], page_count: usize) -> Vec<PdfPageText> {
         Ok::<Vec<PdfPageText>, String>(pages)
     })) {
         Ok(Ok(pages)) => pages,
-        Ok(Err(details)) => return fallback("extraction error", details),
+        Ok(Err(details)) => {
+            tracing::warn!(%details, "PDF text extraction failed; continuing with empty page text");
+            indices
+                .iter()
+                .map(|&index| empty_page_text(index))
+                .collect()
+        }
         Err(panic) => {
             let details = panic_message(&panic);
-            return fallback("panic", details);
+            tracing::warn!(%details, "PDF text extraction panicked; continuing with empty page text");
+            indices
+                .iter()
+                .map(|&index| empty_page_text(index))
+                .collect()
         }
-    };
+    }
+}
+
+fn truncate_to_byte_limit(text: &mut String, limit: usize) {
+    if text.len() <= limit {
+        return;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+}
+
+/// Per-page text budget for on-demand page-range reads. Pages beyond the cap
+/// are truncated with an explicit marker rather than dropping the range.
+fn apply_page_text_budget(pages: Vec<PdfPageText>) -> Vec<PdfPageText> {
+    pages
+        .into_iter()
+        .map(|mut page| {
+            if page.text.len() > MAX_EXTRACTED_PAGE_BYTES {
+                truncate_to_byte_limit(&mut page.text, MAX_EXTRACTED_PAGE_BYTES);
+                page.text.push_str(&format!(
+                    "\n[Page {} text truncated to {} bytes]\n",
+                    page.page.get(),
+                    MAX_EXTRACTED_PAGE_BYTES
+                ));
+            }
+            page
+        })
+        .collect()
+}
+
+/// Extracts per-page text with Pdfium. Extraction is best-effort: any failure
+/// (library unavailable, malformed fonts, panic inside the library glue) degrades
+/// to empty page text while the rendered page images remain available to the model.
+fn extract_page_text(bytes: &[u8], page_count: usize) -> Vec<PdfPageText> {
+    let indices: Vec<usize> = (0..page_count).collect();
+    let extracted = collect_page_texts(bytes, &indices);
 
     let total_bytes = extracted.iter().map(|page| page.text.len()).sum::<usize>();
     if total_bytes > MAX_EXTRACTED_TEXT_BYTES {
-        return fallback(
-            "extracted text exceeds budget",
-            format!(
-                "extracted {} bytes; maximum is {} bytes",
-                total_bytes, MAX_EXTRACTED_TEXT_BYTES
-            ),
+        tracing::warn!(
+            page_count,
+            extracted = total_bytes,
+            maximum = MAX_EXTRACTED_TEXT_BYTES,
+            "PDF extracted text exceeds budget; continuing with empty page text"
         );
+        return indices.into_iter().map(empty_page_text).collect();
     }
     extracted
 }
@@ -542,6 +608,73 @@ fn reserve_budget(counter: &AtomicU64, amount: u64, limit: u64) -> Result<(), ()
         })
         .map(|_| ())
         .map_err(|_| ())
+}
+
+pub fn validate_page_range(
+    start_page: usize,
+    end_page: usize,
+    page_count: usize,
+) -> Result<(), PdfDerivationError> {
+    if start_page == 0 || end_page < start_page || end_page > page_count {
+        return Err(PdfDerivationError::PageRangeOutOfBounds {
+            start: start_page,
+            end: end_page,
+            page_count,
+        });
+    }
+    Ok(())
+}
+
+/// Extract per-page text for an inclusive 1-based page range. Falls back to
+/// empty page text when Pdfium is unavailable or errors; per-page output is
+/// capped at `MAX_EXTRACTED_PAGE_BYTES` with a marker.
+pub async fn extract_pdf_text_pages(
+    bytes: Arc<[u8]>,
+    start_page: usize,
+    end_page: usize,
+) -> Result<PdfPageTextChunk, PdfDerivationError> {
+    tokio::task::spawn_blocking(move || {
+        let pdf = load_pdf(bytes.as_ref())?;
+        let page_count = pdf.pages().len();
+        validate_page_range(start_page, end_page, page_count)?;
+        let indices: Vec<usize> = (start_page - 1..end_page).collect();
+        Ok(PdfPageTextChunk {
+            page_count,
+            pages: apply_page_text_budget(collect_page_texts(bytes.as_ref(), &indices)),
+        })
+    })
+    .await
+    .map_err(render_join_error)?
+}
+
+/// Render an inclusive 1-based page range. Single-range reads skip the shared
+/// render pool; callers bound the range instead (at most 16 pages).
+pub async fn render_pdf_pages_range(
+    bytes: Arc<[u8]>,
+    config: &PdfConfig,
+    start_page: usize,
+    end_page: usize,
+) -> Result<PdfPageRenderChunk, PdfDerivationError> {
+    let page_count = pdf_page_count(Arc::clone(&bytes)).await?;
+    validate_page_range(start_page, end_page, page_count)?;
+    let config = config.clone();
+    tokio::task::spawn_blocking(move || {
+        let indices: Vec<usize> = (start_page - 1..end_page).collect();
+        let pixels = AtomicU64::new(0);
+        let rendered_bytes = AtomicU64::new(0);
+        Ok::<PdfPageRenderChunk, PdfDerivationError>(PdfPageRenderChunk {
+            page_count,
+            pages: render_page_partition(
+                bytes.as_ref(),
+                &indices,
+                &config,
+                &pixels,
+                &rendered_bytes,
+            )?,
+        })
+    })
+    .await
+    .map_err(render_join_error)?
 }
 
 fn render_join_error(error: JoinError) -> PdfDerivationError {
@@ -833,6 +966,74 @@ mod tests {
             .get_or_derive(&reference(&bytes), bytes, &config)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn page_range_validation_rejects_zero_and_out_of_bounds() {
+        assert!(validate_page_range(0, 5, 10).is_err());
+        assert!(validate_page_range(3, 2, 10).is_err());
+        assert!(validate_page_range(1, 11, 10).is_err());
+        assert!(validate_page_range(1, 10, 10).is_ok());
+        assert!(validate_page_range(10, 10, 10).is_ok());
+
+        let bytes = test_pdf(10, Some("Bounded page"));
+        let error = extract_pdf_text_pages(bytes, 1, 11).await.unwrap_err();
+        assert!(matches!(
+            error,
+            PdfDerivationError::PageRangeOutOfBounds {
+                start: 1,
+                end: 11,
+                page_count: 10,
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn extract_page_text_range_returns_only_requested_pages() {
+        if !pdfium_available() {
+            eprintln!("skipping: Pdfium is not installed; set NENJO_PDFIUM_LIBRARY");
+            return;
+        }
+        let bytes = test_pdf(6, Some("Chunked extraction"));
+        let chunk = extract_pdf_text_pages(bytes, 2, 4).await.unwrap();
+
+        assert_eq!(chunk.page_count, 6);
+        assert_eq!(chunk.pages.len(), 3);
+        assert_eq!(chunk.pages[0].page.get(), 2);
+        assert_eq!(chunk.pages[2].page.get(), 4);
+        assert!(chunk.pages[1].text.contains("Chunked extraction page 3"));
+        assert!(!chunk.pages[0].text.contains("Chunked extraction page 1"));
+    }
+
+    #[tokio::test]
+    async fn render_page_range_returns_only_requested_pages() {
+        let bytes = test_pdf(6, Some("Render coverage"));
+        let chunk = render_pdf_pages_range(bytes, &compact_config(), 3, 5)
+            .await
+            .unwrap();
+
+        assert_eq!(chunk.page_count, 6);
+        assert_eq!(chunk.pages.len(), 3);
+        assert_eq!(chunk.pages[0].page.get(), 3);
+        assert_eq!(chunk.pages[2].page.get(), 5);
+        assert!(
+            chunk
+                .pages
+                .iter()
+                .all(|page| page.png.starts_with(b"\x89PNG\r\n\x1a\n"))
+        );
+    }
+
+    #[test]
+    fn per_page_text_budget_marks_truncation() {
+        let long_text = "L".repeat(MAX_EXTRACTED_PAGE_BYTES + 1);
+        let pages = apply_page_text_budget(vec![PdfPageText {
+            page: PdfPageNumber::from_index(0),
+            text: long_text,
+        }]);
+
+        assert!(pages[0].text.contains("[Page 1 text truncated to"));
+        assert!(pages[0].text.len() < MAX_EXTRACTED_PAGE_BYTES + 200);
     }
 
     #[tokio::test]

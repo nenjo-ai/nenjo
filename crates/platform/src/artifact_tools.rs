@@ -350,9 +350,16 @@ impl ArtifactReadPlan {
         }
         match view {
             ArtifactReadView::Automatic => Ok(Self::ModelInput),
-            ArtifactReadView::Text => bail!(
-                "artifact media type '{media_type}' cannot be represented as UTF-8 text; use view='automatic' for model inspection"
-            ),
+            ArtifactReadView::Text => {
+                if media_type == "application/pdf" {
+                    bail!(
+                        "artifact media type '{media_type}' cannot be represented as UTF-8 text; PDFs are paginated, so use read_pdf_pages (selector path/artifact_id, pages.start/end, view='text' or 'image'; at most 8 pages per call)"
+                    )
+                }
+                bail!(
+                    "artifact media type '{media_type}' cannot be represented as UTF-8 text; use view='automatic' for model inspection"
+                )
+            }
         }
     }
 }
@@ -481,13 +488,18 @@ where
 
 fn model_input_result(metadata: &ArtifactMetadata, catalog_path: Option<&str>) -> ToolResult {
     let header = render_artifact_header(metadata, catalog_path);
-    ToolResult::success(format!(
+    let mut output = format!(
         "{header}inspection: automatic model input\n---\nThe immutable artifact is attached as a typed input for inspection."
-    ))
-    .with_artifact(metadata.reference().clone())
+    );
+    if metadata.reference().media_type().essence_str() == "application/pdf" {
+        output.push_str(
+            "\nPDFs are paginated inputs; for large or page-cited inspection use read_pdf_pages (selector path/artifact_id, pages.start/end, view='text' or 'image'; at most 8 pages per call).",
+        );
+    }
+    ToolResult::success(output).with_artifact(metadata.reference().clone())
 }
 
-fn render_artifact_header(metadata: &ArtifactMetadata, catalog_path: Option<&str>) -> String {
+pub fn render_artifact_header(metadata: &ArtifactMetadata, catalog_path: Option<&str>) -> String {
     let path = catalog_path
         .map(|path| format!("catalog_path: {path}\n"))
         .unwrap_or_default();
@@ -529,7 +541,7 @@ fn parent_catalog_path(path: &str) -> String {
         .unwrap_or_default()
 }
 
-async fn resolve_artifact_path(
+pub async fn resolve_artifact_path(
     client: &PlatformManifestClient,
     raw_path: &str,
 ) -> Result<ArtifactEntryRecord> {

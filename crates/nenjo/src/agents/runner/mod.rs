@@ -2,6 +2,7 @@
 use crate::concurrency::ExecutionContext;
 pub mod chat;
 pub(crate) mod compaction;
+pub(crate) mod context_budget;
 mod tool_calls;
 pub(crate) mod turn_loop;
 pub mod types;
