@@ -909,7 +909,7 @@ where
                 let budget_used_tokens = token_estimator
                     .estimate(&messages)
                     .saturating_add(tool_schema_tokens);
-                context_budget::upsert_context_budget(
+                context_budget::append_context_budget(
                     &mut messages,
                     context_budget::render_context_budget(
                         raw_context_window,

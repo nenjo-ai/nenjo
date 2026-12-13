@@ -15,7 +15,7 @@ Every model request is assembled in this order:
 5. Prior turn context and conversation messages, in chronological order
 6. Current turn control context
 7. Current turn data context
-8. Current raw user input
+8. Current raw user input; subsequent LLM calls append a `turn-usage` budget message at the end
 
 `ConversationMessage::RuntimeContext` distinguishes session and turn snapshots
 inside the runtime and independently records whether a message is control or
@@ -110,14 +110,19 @@ the context block. Chat, task, and gate prompt templates do not exist.
 
 ### Context-budget message
 
-In addition to the turn snapshots, each LLM call carries a refreshed
-`<context-budget>` control message (schema `nenjo.context-budget/v1`) reporting
-window tokens, the configured compaction trigger percent, and the estimated
-usage percent. It is authored by the turn loop, marked authority `control`,
-and replaced in place on every model call — there is at most one instance in
-the conversation at any time. The runtime-context protocol instructs agents to
-act on it as guidance: record progress to a workspace file or memory before
-compaction replaces older detail with summaries.
+The session-control context carries a static `<context-budget>` fragment (schema
+`nenjo.context-budget/v1`) with the standing guidance: persist per-chunk notes
+before the estimated percent reaches the compaction trigger, and do not re-read
+consumed context. Its bytes are identical across turns in a session epoch and it
+is emitted only when the session snapshot is created, once per session epoch.
+A retry reuses the persisted session context rather than generating a new one.
+
+Each LLM call appends a compact `<context-budget>` control message (scope
+`turn-usage`) reporting window tokens, the compaction trigger percent, and the
+estimated percent used — nothing else. It is authored by the turn loop, marked
+authority `control`, and appended at the end of the request so the instruction
+and prefix bytes stay stable across iterations; older updates are left in place
+and drain naturally under compaction and transcript replay.
 
 ## Persistence and retries
 
