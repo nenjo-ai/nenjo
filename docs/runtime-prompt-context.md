@@ -108,6 +108,17 @@ Data contains:
 The current chat message or task instructions remain the raw user message after
 the context block. Chat, task, and gate prompt templates do not exist.
 
+### Context-budget message
+
+In addition to the turn snapshots, each LLM call carries a refreshed
+`<context-budget>` control message (schema `nenjo.context-budget/v1`) reporting
+window tokens, the configured compaction trigger percent, and the estimated
+usage percent. It is authored by the turn loop, marked authority `control`,
+and replaced in place on every model call — there is at most one instance in
+the conversation at any time. The runtime-context protocol instructs agents to
+act on it as guidance: record progress to a workspace file or memory before
+compaction replaces older detail with summaries.
+
 ## Persistence and retries
 
 Session and turn contexts are transcript events. Replay canonicalizes each scope
