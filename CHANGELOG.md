@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.46.0](https://github.com/nenjo-ai/nenjo/compare/v0.45.0...v0.46.0) - 2026-12-13
+
+### Added
+
+- *(nenjo,worker)* bounded, page-cited PDF reads and context budget visibility ([#144](https://github.com/nenjo-ai/nenjo/pull/144))
+
+### Other
+
+- Finalized core feature improvements ([#56](https://github.com/nenjo-ai/nenjo/pull/56))
+
 ### Added
 
 - Add the `read_pdf_pages` worker tool: bounded, page-cited reads of large PDF artifacts in chunks of at most 8 pages per call, with a `text` view (embedded text, no image route required) and an `image` view (page renders as typed model inputs).
