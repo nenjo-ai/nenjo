@@ -840,6 +840,24 @@ mod tests {
         assert!(description.contains("`command -v` does not bypass"));
     }
 
+    #[tokio::test]
+    async fn shell_timeout_envelope_reports_partial_output_and_effective_cap() {
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: std::env::temp_dir(),
+            ..SecurityPolicy::default()
+        });
+        let tool = ShellTool::new(security, test_runtime()).with_timeout_secs(1);
+        let result = tool.execute(json!({ "command": "sleep 3" })).await.unwrap();
+        assert!(!result.success);
+        let output: serde_json::Value =
+            serde_json::from_str(&result.output.text_content()).unwrap();
+        assert_eq!(output["partial"], true);
+        assert_eq!(output["timeout_secs"], 1);
+        assert!(output["hint"].as_str().unwrap().contains("Partial output"));
+        assert!(result.error.as_deref().unwrap().contains("1s"));
+    }
+
     #[test]
     fn shell_tool_schema_has_command() {
         let tool = ShellTool::new(test_security(AutonomyLevel::Supervised), test_runtime());

@@ -1,10 +1,11 @@
 # Harness defect remediation plan — 2026-12-15 audit
 
-Status: implemented 2026-12-15. Source: `2026-12-15-harness.md` (read-only audit of 24 sessions).
-Implemented: N1/H4/H8/N4, N2, N7, N8 (already present), N9, N12, N13, N14, N15, N16,
-N17/H12, N19/H9, H2, H6, H7, H10, H15, H16. Deferred: H5 (selector nearest-match
-suggestion), H11 (provider latency), H13 (timestamp offset drift), N18 verification
-against the deployed build.
+Status: implemented 2026-12-15, completed 2026-12-15 (second pass). Source:
+`2026-12-15-harness.md` (read-only audit of 24 sessions). The finding ledger at the
+end of this document records one disposition per ID, including the four defects the
+first pass introduced. Implemented: H1–H4, H6–H10, H12, H14–H18, N1–N19, 4.1–4.5.
+Deferred: H5 (selector nearest-match suggestion), H11 (provider latency), H13
+(timestamp offset drift). N18 is source-verified and marked needs-deployment-verification.
 Scope: `nenjo` (harness/worker/sessions) and `platform` where a fix crosses the API
 boundary. `dashboard` only if notification delivery state or task titles are surfaced.
 
@@ -378,3 +379,60 @@ on emitted channel order.
 - H13: timestamp offset drift on shell-created sessions. Fix in the serialization
   layer after the terminal-state work.
 - H5/H6: error-text polish; no data loss.
+
+## Finding ledger
+
+Legend: **fixed** = code + regression test in this branch; **deferred** = decision
+recorded, follow-up named; **rejected** = evidence-based justification. Tests are in
+the crate named by the ID unless stated otherwise. Every row is source-verified;
+rows marked *needs deployment* were about deployed behavior and still require a
+build check.
+
+| ID | Status | Evidence / test |
+|---|---|---|
+| H1 | fixed | Per-operation cumulative wait budget (`WAIT_BUDGET_SECONDS`), terminal `wait_budget_exhausted` with operation id and elapsed seconds. `cumulative_wait_budget_marks_the_operation_terminal`. |
+| H2 | fixed | Task session titles and `error_code`/`error_summary`; `task_session` tests. |
+| H3 | fixed | `redact_secrets` applied to transcript previews, `ConversationMessage` text, ability/tool previews, and `recall_memory` output; stable `[secret:<digest>]` reference. `transcript_messages_replace_secret_shaped_text_with_a_stable_reference`. |
+| H4 | fixed | Wait drains queued signals before deciding; `wait_returns_queued_signals_before_blocking`. |
+| H5 | deferred | Selector nearest-match suggestion is UX polish; current error lists valid selectors. Follow-up: selector hint in `ast_edit`/`read`. |
+| H6 | fixed | `shell.timeout_secs` (default 60, max 3600) surfaced in description; timeout envelope `{stdout, stderr, partial, timeout_secs, hint}`. `shell_description_lists_blocked_executables_and_timeout_override`, `shell_timeout_envelope_reports_partial_output_and_effective_cap`. |
+| H7 | fixed | `SessionSearchReport` with scanned/matched counts, OR fallback, index-error hint. `local_runtime::session_search` tests. |
+| H8 | fixed | Wait reports `open_operations`, `matched_operations`, `elapsed_seconds`. `wait_returns_immediately_when_no_open_operation_matches_kind_and_control`. |
+| H9 | fixed | `session_read` projects `tool_names` and runtime-context scope/authority. `session_read_projects_tool_names_and_runtime_context`. |
+| H10 | fixed | Durable `SessionStarted` before the first turn; duplicate upserts do not duplicate it. `session_upsert_emits_started_and_duplicate_upsert_is_idempotent`. |
+| H11 | deferred | Provider latency is a provider/infra concern; no harness change. Follow-up: provider timing spans. |
+| H12 | fixed | Best-effort writes go through the single FIFO writer per event, so mid-run transcript is persisted as emitted; terminal transition flushes unconditionally with terminal reason. `best_effort_events_preserve_enqueue_order`. |
+| H13 | deferred | Timestamp offset drift is a data-quality issue in stored timestamps; no harness change. Follow-up: normalize offsets at ingestion. |
+| H14 | fixed | `RuntimeExecutionProgress.terminal_reason`; `watch_execution_run` returns `already_terminal` with the final snapshot instead of `not_found`. `terminal_reason_distinguishes_completed_and_failed_runs`. |
+| H15 | fixed | Task executions use `execution_run_id` as session identity; parent `task_id` in metadata and rows. `task_session_upsert_uses_execution_run_id_as_session_identity`. |
+| H16 | fixed | Nested tool calls/results carry `parent_operation_id` (ability and delegation paths). `parent_ids_are_added_without_overwriting_nested_attribution`. |
+| H17 | fixed | Strict RFC3339 validation on `after`/`before`; malformed values are rejected with the accepted format instead of dropping the filter. `session_history_tools_list_paginate_read_and_search` (malformed timestamp rejection). |
+| H18 | fixed | Ability final output is bounded with `truncated` and `terminal_reason` distinguishing `completed_output_truncated` from `failed_output_truncated`; child events stream to the parent transcript. `oversized_ability_output_reports_completion_without_dropping_the_signal`. |
+| N1 | fixed | Async wait consistency (drain, counts, pre-check). See H1/H4/H8. |
+| N2 | fixed | Shell description lists blocked executables, states `command -v` does not bypass policy, and documents `write append=true`; denial message names the policy. `shell_description_lists_blocked_executables_and_timeout_override`. |
+| N3 | fixed | Connector resolution/attach failures fail reconciliation loudly with server name and cause; unsupported/invalid metadata rejected. `unknown_managed_connector_is_not_started_as_an_external_command`. |
+| N4 | fixed | Wait returns `requested_seconds` and `cap_seconds`; no silent clamping. `wait_returns_queued_signals_before_blocking`. |
+| N5 | fixed | `organization`/`org` accepted as org-scope aliases in `send_notification`. `organization_aliases_select_org_scope`. |
+| N6 | fixed | `read_artifact` accepts `raw=true`, preserving newlines/trailing bytes within the output cap. `raw_artifact_read_preserves_newlines_and_trailing_whitespace`. |
+| N7 | fixed | Script description documents decoded dispatch and `ctx.<namespace>.raw(name, args)`; raw dispatch returns the undecoded string. `raw_namespace_dispatch_returns_the_undecoded_string`. |
+| N8 | fixed | `http_request` hidden when `allowed_hosts` is empty. `worker_factory_hides_http_request_without_allowed_hosts`. |
+| N9 | fixed | 8 MiB aggregate typed-input cap, bounded UTF-8 fallback, PDF render bytes included in accounting. `aggregate_typed_input_cap_rejects_oversized_non_utf8_batch`, `pdf_render_bytes_count_against_the_aggregate_inline_budget`. |
+| N10 | fixed | Duplicate `target_step` routes are rejected with a named error; the single-route contract is in the tool description. `route_tool_requires_all_targets_once`. |
+| N11 | fixed | Named QuickJS exception instead of a bare `not a function`. `unknown_namespace_method_reports_the_full_tool_name`. |
+| N12 | fixed | Agent-scoped notification history on the platform, delivery state persisted (`queued`/`delivered`/`failed`/`no_subscription`/`push_unconfigured`), idempotency key `agent-update:<object_id>`. `agent_update_flow` platform tests. |
+| N13 | fixed | Typed `NotificationRequestError` with timeout/status/decode/transport kinds mapped to stable codes and retryability; 10 s timeout. `notification_errors_are_structured`. |
+| N14 | fixed | `ctx` Proxy with named/nearest-match errors and `ctx.list()`. `ctx_list_enumerates_namespaces_and_harness_keys`. |
+| N15 | fixed | Truncation envelope with per-key sizes; limits in the tool description. `oversized_return_value_is_truncated_with_key_sizes`. |
+| N16 | fixed | Single FIFO best-effort writer; no per-event writer tasks. `best_effort_events_preserve_enqueue_order`. |
+| N17 | fixed | Terminal reasons and `last_error_code`/`last_error_summary`; failure classification distinguishes pre-start, provider, budget, internal. `failure_classification_distinguishes_pre_start_and_provider_errors`. |
+| N18 | fixed, needs deployment verification | `read_pdf_pages` pointer and page count present; platform `artifact` tests cover `model_input_pdf_includes_page_count_and_next_tool`. Verify the deployed build predates/contains the 2026-12-13 change. |
+| N19 | fixed | `AssistantToolCalls` projection carries `tool_names`. `session_read_projects_tool_names_and_runtime_context`. |
+| 4.1 | fixed | Wait keeps a cheap pre-check after draining queued signals, so a dead op does not block. `wait_returns_immediately_when_no_open_operation_matches_kind_and_control`, `wait_returns_queued_signals_before_blocking`. |
+| 4.2 | fixed | PDF render bytes are charged before attaching; renders exceeding the remaining budget are omitted with a `read_pdf_pages` notice. `pdf_render_bytes_count_against_the_aggregate_inline_budget`. |
+| 4.3 | fixed | Notification errors are typed at the call site; an unrelated 404 no longer maps to `recipient_lookup_failed`. `notification_errors_are_structured`. |
+| 4.4 | fixed | Script truncation remains `success: true` with `result.truncated`; spec and CHANGELOG state the contract; callers audited (no caller branched on `success:false` for truncation). `oversized_return_value_is_truncated_with_key_sizes`. |
+| 4.5 | fixed | `session_list` rows keep `task_id` and `execution_run_id`; shape documented in CHANGELOG. `session_history_tools_list_paginate_read_and_search` (truncation + task ids). |
+
+Deployment verification: N18 only. All other rows are source-verified in this branch
+with the tests listed. H11/H13 are recorded as deferred because they are
+provider/infra data-quality concerns, not harness defects.

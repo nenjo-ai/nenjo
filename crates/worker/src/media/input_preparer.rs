@@ -753,6 +753,29 @@ mod tests {
         }
     }
 
+    struct MultiMaterializer {
+        artifacts: Vec<(ArtifactRef, Arc<[u8]>)>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ArtifactMaterializer for MultiMaterializer {
+        async fn materialize(
+            &self,
+            _org_id: Uuid,
+            artifact: &ArtifactRef,
+        ) -> Result<MaterializedArtifact, ArtifactMaterializationError> {
+            let bytes = self
+                .artifacts
+                .iter()
+                .find(|(reference, _)| reference == artifact)
+                .map(|(_, bytes)| Arc::clone(bytes))
+                .expect("materialized artifact is registered");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            MaterializedArtifact::new_verified(artifact.clone(), bytes)
+        }
+    }
+
     fn model() -> ModelManifest {
         ModelManifest {
             name: "vision".into(),
@@ -1346,6 +1369,76 @@ mod tests {
         assert!(context.contains("Locally extracted evidence page 1"));
         assert!(context.contains("Locally extracted evidence page 3"));
         assert_eq!(materializer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn pdf_render_bytes_count_against_the_aggregate_inline_budget() {
+        if !crate::media::pdf::pdfium_available() {
+            eprintln!("skipping: Pdfium is not installed; set NENJO_PDFIUM_LIBRARY");
+            return;
+        }
+        let pdf_bytes = test_pdf(1, Some("Single page render"));
+        let pdf_reference = pdf_reference(&pdf_bytes);
+        let text_bytes: Arc<[u8]> = Arc::from(vec![b'a'; 8 * 1024 * 1024 - 512]);
+        let text_reference = ArtifactRef::new(
+            ArtifactId::parse(Uuid::new_v4()).unwrap(),
+            Sha256Digest::parse(&format!("sha256:{:x}", Sha256::digest(&text_bytes))).unwrap(),
+            MediaType::parse("text/plain").unwrap(),
+            ArtifactSize::new(text_bytes.len() as u64),
+        );
+        let materializer = Arc::new(MultiMaterializer {
+            artifacts: vec![
+                (pdf_reference.clone(), pdf_bytes),
+                (text_reference.clone(), text_bytes),
+            ],
+            calls: AtomicUsize::new(0),
+        });
+        let messages = vec![ConversationMessage::chat(
+            ChatMessage::user("Inspect both").with_artifacts(vec![
+                ArtifactInput::new(pdf_reference, ArtifactInputSource::UserAttachment),
+                ArtifactInput::new(text_reference, ArtifactInputSource::UserAttachment),
+            ]),
+        )];
+        let manifests = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ModelProviderRegistry::new(Default::default()));
+        let preparer = ArtifactInputPreparerCore::new(
+            Uuid::new_v4(),
+            materializer.clone(),
+            manifests.path().to_path_buf(),
+            registry,
+            TestAnalyzer {
+                calls: Arc::new(AtomicUsize::new(0)),
+                usage: TokenUsage::default(),
+            },
+            compact_pdf_config(),
+        );
+        let mut reader = agent();
+        reader.platform_scopes = vec!["artifacts:read".into()];
+
+        let prepared = preparer
+            .prepare(&messages, &reader, &model())
+            .await
+            .unwrap();
+
+        let context = prepared
+            .request_messages
+            .iter()
+            .filter_map(ConversationMessage::as_chat)
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            context.contains("Rendered PDF pages omitted"),
+            "expected render omission notice, got: {context}"
+        );
+        assert!(context.contains("read_pdf_pages"));
+        let inline_bytes = prepared
+            .request_messages
+            .iter()
+            .flat_map(ConversationMessage::artifact_references)
+            .map(|artifact| artifact.size().bytes())
+            .sum::<u64>();
+        assert!(inline_bytes <= MAX_AGGREGATE_INLINE_INPUT_BYTES);
     }
 
     #[tokio::test]

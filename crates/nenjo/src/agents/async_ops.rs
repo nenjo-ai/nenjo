@@ -2474,6 +2474,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wait_returns_queued_signals_before_blocking() {
+        let manager = AsyncOpManager::new();
+        let started = manager.start(shell_request("shell-1"), None).await;
+        started
+            .handle
+            .complete(
+                AsyncOpSignal::Completed {
+                    summary: "done".into(),
+                    output: None,
+                },
+                None,
+            )
+            .await;
+
+        let result = manager.wait(30, AsyncOpWaitFilter::all()).await;
+
+        assert_eq!(result.elapsed_seconds, 0);
+        assert_eq!(result.woken_by, "operation_result");
+        assert_eq!(result.updates.len(), 1);
+    }
+
+    #[tokio::test]
     async fn wait_returns_immediately_when_no_open_operation_matches_kind_and_control() {
         let manager = AsyncOpManager::new();
         manager.start(shell_request("shell-1"), None).await;

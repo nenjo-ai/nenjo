@@ -486,14 +486,7 @@ where
         let contents = std::str::from_utf8(materialized.bytes())
             .context("artifact declares textual content but is not valid UTF-8")?;
         let rendered = if args.raw {
-            let mut raw = contents.to_string();
-            if raw.len() > MAX_OUTPUT_BYTES {
-                raw.truncate(raw.floor_char_boundary(MAX_OUTPUT_BYTES));
-                raw.push_str(&format!(
-                    "\n... [raw output bounded at {MAX_OUTPUT_BYTES} bytes; use start_line/line_count for narrower reads]"
-                ));
-            }
-            raw
+            render_raw_artifact(contents)
         } else {
             render_artifact_lines(contents, args.start_line, args.line_count)?
         };
@@ -660,6 +653,17 @@ async fn current_org_id<E>(backend: &PlatformArtifactToolsBackend<E>) -> Result<
 
 fn is_textual_media_type(media_type: &str) -> bool {
     nenjo_content::is_utf8_text_media_type(media_type)
+}
+
+fn render_raw_artifact(contents: &str) -> String {
+    let mut raw = contents.to_string();
+    if raw.len() > MAX_OUTPUT_BYTES {
+        raw.truncate(raw.floor_char_boundary(MAX_OUTPUT_BYTES));
+        raw.push_str(&format!(
+            "\n... [raw output bounded at {MAX_OUTPUT_BYTES} bytes; use start_line/line_count for narrower reads]"
+        ));
+    }
+    raw
 }
 
 fn render_artifact_lines(contents: &str, start_line: usize, line_count: usize) -> Result<String> {
@@ -1069,6 +1073,13 @@ mod tests {
         assert!(ArtifactCatalogDirectoryPath::parse("Reports/../Secret").is_err());
         assert!(ArtifactCatalogDirectoryPath::parse("/Reports").is_err());
         assert!(ArtifactCatalogDirectoryPath::parse("Reports/").is_err());
+    }
+
+    #[test]
+    fn raw_artifact_read_preserves_newlines_and_trailing_whitespace() {
+        let contents = "first\n  second \nthird\n";
+        let rendered = render_raw_artifact(contents);
+        assert_eq!(rendered, contents);
     }
 
     #[test]
