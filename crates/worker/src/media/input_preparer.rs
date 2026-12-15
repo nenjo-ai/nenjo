@@ -137,12 +137,20 @@ where
         );
         let primary = PrimaryArtifactModel::from(model);
         let current_turn_inputs = collect_current_turn_artifact_inputs(messages);
-        let non_pdf_bytes = inputs
+        let artifact_reads_available = ManifestAccessPolicy::new(agent.platform_scopes.clone())
+            .can_read_resource(ScopeResource::Artifacts);
+        // UTF-8 text artifacts can move to bounded reads, so only non-routable
+        // inputs reserve space against the inline budget before PDF preparation.
+        let reserved_non_pdf_bytes = inputs
             .iter()
             .filter(|input| input.artifact().media_type().essence_str() != "application/pdf")
+            .filter(|input| {
+                !(artifact_reads_available && input.artifact().media_type().is_utf8_text())
+            })
             .map(|input| input.artifact().size().bytes())
             .sum::<u64>();
-        let pdf_inline_budget = MAX_AGGREGATE_INLINE_INPUT_BYTES.saturating_sub(non_pdf_bytes);
+        let pdf_inline_budget =
+            MAX_AGGREGATE_INLINE_INPUT_BYTES.saturating_sub(reserved_non_pdf_bytes);
         let mut pdfs = self
             .prepare_local_pdfs(
                 inputs,
@@ -156,8 +164,6 @@ where
         let mut routable_inputs = std::mem::take(&mut pdfs.remaining_inputs);
         let mut historical_omissions = Vec::new();
         let mut tool_backed_text_inputs = Vec::new();
-        let artifact_reads_available = ManifestAccessPolicy::new(agent.platform_scopes.clone())
-            .can_read_resource(ScopeResource::Artifacts);
         let mut aggregate_inline_bytes = routable_inputs
             .iter()
             .map(|input| input.artifact().size().bytes())
@@ -1428,10 +1434,9 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            context.contains("Rendered PDF pages omitted"),
-            "expected render omission notice, got: {context}"
+            !context.contains("Rendered PDF pages omitted"),
+            "routable UTF-8 text must not reserve PDF render budget: {context}"
         );
-        assert!(context.contains("read_pdf_pages"));
         let inline_bytes = prepared
             .request_messages
             .iter()

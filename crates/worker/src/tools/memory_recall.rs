@@ -4,7 +4,6 @@ use crate::tools::memory::AgentMemory;
 use crate::tools::memory::SearchFilters;
 use crate::tools::{Tool, ToolCategory, ToolResult};
 use async_trait::async_trait;
-use nenjo_harness::redact_secrets;
 use serde_json::json;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -193,7 +192,7 @@ impl Tool for MemoryRecallTool {
                 output,
                 "- [{}] {}{score_str} (confidence: {:.0}%, id: {})",
                 item.category,
-                redact_secrets(&item.fact),
+                item.fact,
                 item.confidence * 100.0,
                 item.id,
             );

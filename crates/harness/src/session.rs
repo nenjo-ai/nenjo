@@ -13,7 +13,6 @@ use nenjo_sessions::{
     SessionTransition, SessionUpsert, SessionWriteOutcome, TaskSessionUpsert, TokenUsage,
     TraceEvent, TracePhase, TranscriptQuery,
 };
-use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -851,7 +850,7 @@ pub fn transcript_payloads_from_turn_event(
         }],
         nenjo::TurnEvent::TranscriptMessage { message } => {
             vec![SessionTranscriptEventPayload::ConversationMessage {
-                message: redact_transcript_message(message),
+                message: message.clone(),
             }]
         }
         nenjo::TurnEvent::CompactionApplied {
@@ -1243,70 +1242,12 @@ struct TraceEventFields {
     usage: TokenUsage,
 }
 
-fn redact_transcript_message(message: &ConversationMessage) -> ConversationMessage {
-    match message {
-        ConversationMessage::Chat(chat) => ConversationMessage::Chat(nenjo_models::ChatMessage {
-            role: chat.role,
-            content: redact_secrets(&chat.content),
-            artifacts: chat.artifacts.clone(),
-        }),
-        ConversationMessage::AssistantToolCalls { text, tool_calls } => {
-            ConversationMessage::AssistantToolCalls {
-                text: text.as_deref().map(redact_secrets),
-                tool_calls: tool_calls.clone(),
-            }
-        }
-        ConversationMessage::ArtifactAnalysis(analysis) => {
-            ConversationMessage::ArtifactAnalysis(nenjo_models::ArtifactAnalysisMessage {
-                text: redact_secrets(&analysis.text),
-                source_inputs: analysis.source_inputs.clone(),
-                analyzer: analysis.analyzer.clone(),
-            })
-        }
-        other => other.clone(),
-    }
-}
-
 fn preview(value: &str) -> String {
-    let redacted = redact_secrets(value);
     let mut out = String::new();
-    for ch in redacted.chars().take(PREVIEW_CHAR_LIMIT) {
+    for ch in value.chars().take(PREVIEW_CHAR_LIMIT) {
         out.push(ch);
     }
     out
-}
-
-/// Replace secret-shaped tokens with a stable fingerprint reference.
-pub fn redact_secrets(value: &str) -> String {
-    value
-        .split_whitespace()
-        .map(|token| {
-            let trimmed = token.trim_matches(|c: char| {
-                matches!(
-                    c,
-                    ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}' | '"' | '\''
-                )
-            });
-            let lower = trimmed.to_ascii_lowercase();
-            let secret_shaped = trimmed.len() >= 20
-                && (lower.starts_with("sk-")
-                    || lower.starts_with("ghp_")
-                    || lower.starts_with("gho_")
-                    || lower.starts_with("xoxb-")
-                    || lower.starts_with("xoxp-")
-                    || lower.starts_with("akia")
-                    || lower.starts_with("bearer")
-                    || lower.starts_with("eyj")
-                    || (trimmed.len() >= 32 && trimmed.chars().all(|c| c.is_ascii_alphanumeric())));
-            if secret_shaped {
-                let digest = Sha256::digest(trimmed.as_bytes());
-                format!("[secret:{:x}]", digest)
-            } else {
-                token.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn conversation_message_kind(message: &ConversationMessage) -> &'static str {
@@ -1347,21 +1288,6 @@ mod tests {
     use nenjo_sessions::{
         SessionRuntimeEvent, SessionTranscriptEvent, SessionTranscriptEventPayload,
     };
-
-    #[test]
-    fn transcript_messages_replace_secret_shaped_text_with_a_stable_reference() {
-        let secret = "sk-live-0123456789abcdefghijklmnop";
-        let message = ConversationMessage::chat(nenjo_models::ChatMessage::user(format!(
-            "token {secret} was used"
-        )));
-        let redacted = redact_transcript_message(&message);
-        let ConversationMessage::Chat(chat) = redacted else {
-            panic!("expected chat message");
-        };
-        assert!(!chat.content.contains(secret));
-        assert!(chat.content.contains("[secret:"));
-        assert_eq!(redact_secrets(secret), redact_secrets(secret));
-    }
 
     #[test]
     fn replay_honors_history_compacted_rewrite() {

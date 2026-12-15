@@ -2222,6 +2222,18 @@ async fn session_history_tools_list_paginate_read_and_search() {
     assert!(page["next_cursor"].is_string());
     assert_eq!(page["truncated"], true);
     assert_eq!(page["limit"], 1);
+    assert_eq!(page["requested_limit"], 1);
+    assert_eq!(page["limit_cap"], 50);
+
+    let oversized = tool("session_list")
+        .execute(serde_json::json!({ "limit": 999 }))
+        .await
+        .unwrap();
+    let oversized: serde_json::Value =
+        serde_json::from_str(&oversized.output.text_content()).unwrap();
+    assert_eq!(oversized["limit"], 50);
+    assert_eq!(oversized["requested_limit"], 999);
+    assert_eq!(oversized["limit_cap"], 50);
     let cursor = page["next_cursor"].as_str().unwrap().to_string();
 
     // Pagination resumes without overlap or loss.

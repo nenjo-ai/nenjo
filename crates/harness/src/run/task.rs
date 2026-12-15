@@ -209,7 +209,7 @@ where
                         execution_run_id,
                         crate::task_session::failure_code(
                             &harness.sessions(),
-                            task_id,
+                            execution_run_id,
                             &error.to_string(),
                         )
                         .await,
@@ -539,7 +539,7 @@ where
                         execution_run_id,
                         crate::task_session::failure_code(
                             &harness.sessions(),
-                            task_id,
+                            execution_run_id,
                             &error.to_string(),
                         )
                         .await,

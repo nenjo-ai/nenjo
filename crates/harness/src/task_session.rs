@@ -425,13 +425,112 @@ pub async fn transition_task_session<P, SessionRt>(
 
 #[cfg(test)]
 mod tests {
-    use nenjo_sessions::{SessionRuntimeEvent, SessionStatus};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use chrono::Utc;
+    use nenjo_sessions::{
+        SessionLeaseGrant, SessionLeaseRequest, SessionRuntime, SessionRuntimeEvent, SessionStatus,
+        SessionTranscriptEvent, SessionTranscriptEventPayload, SessionWriteOutcome,
+        TranscriptQuery,
+    };
     use uuid::Uuid;
 
     use super::{
-        RoutineStepSessionRecord, TaskSessionUpsert, classify_failure,
+        RoutineStepSessionRecord, TaskSessionUpsert, classify_failure, failure_code,
         routine_step_session_upsert_event, task_session_upsert_event,
     };
+
+    struct TranscriptStub {
+        transcripts: Mutex<HashMap<Uuid, Vec<SessionTranscriptEvent>>>,
+    }
+
+    #[async_trait]
+    impl SessionRuntime for TranscriptStub {
+        async fn acquire_session_lease(
+            &self,
+            request: SessionLeaseRequest,
+        ) -> anyhow::Result<SessionLeaseGrant> {
+            Ok(SessionLeaseGrant {
+                session_id: request.session_id,
+                worker_id: request.worker_id,
+                lease_token: Uuid::new_v4(),
+                lease_expires_at: Utc::now() + Duration::from_secs(60),
+            })
+        }
+
+        async fn renew_session_lease(
+            &self,
+            _grant: &SessionLeaseGrant,
+            _ttl: Duration,
+        ) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        async fn release_session_lease(&self, _grant: SessionLeaseGrant) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn record_batch(
+            &self,
+            _grant: &SessionLeaseGrant,
+            _events: Vec<SessionRuntimeEvent>,
+        ) -> anyhow::Result<SessionWriteOutcome> {
+            Ok(SessionWriteOutcome { applied: 0 })
+        }
+
+        async fn read_transcript(
+            &self,
+            session_id: Uuid,
+            _query: TranscriptQuery,
+        ) -> anyhow::Result<Vec<SessionTranscriptEvent>> {
+            Ok(self
+                .transcripts
+                .lock()
+                .unwrap()
+                .get(&session_id)
+                .cloned()
+                .unwrap_or_default())
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_code_reads_the_execution_run_transcript_not_the_parent_task() {
+        let execution_run_id = Uuid::new_v4();
+        let task_id = Uuid::new_v4();
+        let stub = Arc::new(TranscriptStub {
+            transcripts: Mutex::new(HashMap::from([(
+                execution_run_id,
+                vec![SessionTranscriptEvent {
+                    session_id: execution_run_id,
+                    turn_id: None,
+                    seq: 1,
+                    recorded_at: Utc::now(),
+                    payload: SessionTranscriptEventPayload::ConversationMessage {
+                        message: nenjo_models::ConversationMessage::chat(
+                            nenjo_models::ChatMessage::user("work already started"),
+                        ),
+                    },
+                }],
+            )])),
+        });
+        let sessions = crate::HarnessSessions::new(
+            stub.clone(),
+            crate::session::SessionEventWriter::spawn(stub.clone()),
+        );
+
+        assert_eq!(
+            failure_code(&sessions, execution_run_id, "boom").await,
+            "internal"
+        );
+        assert_eq!(
+            failure_code(&sessions, task_id, "boom").await,
+            "failed_before_start"
+        );
+    }
 
     #[test]
     fn failure_classification_distinguishes_pre_start_and_provider_errors() {

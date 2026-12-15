@@ -660,7 +660,7 @@ fn render_raw_artifact(contents: &str) -> String {
     if raw.len() > MAX_OUTPUT_BYTES {
         raw.truncate(raw.floor_char_boundary(MAX_OUTPUT_BYTES));
         raw.push_str(&format!(
-            "\n... [raw output bounded at {MAX_OUTPUT_BYTES} bytes; use start_line/line_count for narrower reads]"
+            "\n... [raw output bounded at {MAX_OUTPUT_BYTES} bytes; use raw=false with start_line/line_count for narrower reads]"
         ));
     }
     raw

@@ -369,8 +369,11 @@ where
     }
 
     /// Override the wall-clock timeout for one shell command.
+    ///
+    /// Configuration validation enforces `1..=3600`; this builder does not
+    /// silently clamp so the effective value is exactly what the caller set.
     pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
-        self.timeout_secs = timeout_secs.clamp(1, 3600);
+        self.timeout_secs = timeout_secs;
         self.description = build_shell_description(&self.security, self.timeout_secs);
         self
     }

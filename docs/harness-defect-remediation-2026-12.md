@@ -1,11 +1,18 @@
 # Harness defect remediation plan — 2026-12-15 audit
 
-Status: implemented 2026-12-15, completed 2026-12-15 (second pass). Source:
-`2026-12-15-harness.md` (read-only audit of 24 sessions). The finding ledger at the
-end of this document records one disposition per ID, including the four defects the
-first pass introduced. Implemented: H1–H4, H6–H10, H12, H14–H18, N1–N19, 4.1–4.5.
+Status: third pass, 2026-12-15. Source: `2026-12-15-harness.md` (read-only audit
+of 24 sessions). The finding ledger at the end records one disposition per audit ID
+and per defect introduced by earlier passes. Implemented: H1, H2, H4, H6–H10,
+H12, H14–H18, N1, N2, N4, N5, N7–N9, N11–N19, 4.1–4.5, D2–D5, D7–D10.
+Withdrawn: H3 and P3 (secret redaction removed entirely, no replacement).
 Deferred: H5 (selector nearest-match suggestion), H11 (provider latency), H13
 (timestamp offset drift). N18 is source-verified and marked needs-deployment-verification.
+
+Third-pass scope override: the second pass's secret redaction was backed out
+completely — `redact_secrets()`, `redact_transcript_message()`, the `preview()`
+call site, the `memory_recall` call, the re-export, the `sha2` dependency, and its
+test. Transcript text and `recall_memory` output now contain exactly what was
+emitted.
 Scope: `nenjo` (harness/worker/sessions) and `platform` where a fix crosses the API
 boundary. `dashboard` only if notification delivery state or task titles are surfaced.
 
@@ -392,7 +399,7 @@ build check.
 |---|---|---|
 | H1 | fixed | Per-operation cumulative wait budget (`WAIT_BUDGET_SECONDS`), terminal `wait_budget_exhausted` with operation id and elapsed seconds. `cumulative_wait_budget_marks_the_operation_terminal`. |
 | H2 | fixed | Task session titles and `error_code`/`error_summary`; `task_session` tests. |
-| H3 | fixed | `redact_secrets` applied to transcript previews, `ConversationMessage` text, ability/tool previews, and `recall_memory` output; stable `[secret:<digest>]` reference. `transcript_messages_replace_secret_shaped_text_with_a_stable_reference`. |
+| H3 | withdrawn | Secret-shaped redaction was removed entirely in the third pass; transcripts and `recall_memory` carry the emitted text unchanged. P3 is withdrawn with it. |
 | H4 | fixed | Wait drains queued signals before deciding; `wait_returns_queued_signals_before_blocking`. |
 | H5 | deferred | Selector nearest-match suggestion is UX polish; current error lists valid selectors. Follow-up: selector hint in `ast_edit`/`read`. |
 | H6 | fixed | `shell.timeout_secs` (default 60, max 3600) surfaced in description; timeout envelope `{stdout, stderr, partial, timeout_secs, hint}`. `shell_description_lists_blocked_executables_and_timeout_override`, `shell_timeout_envelope_reports_partial_output_and_effective_cap`. |
@@ -403,7 +410,7 @@ build check.
 | H11 | deferred | Provider latency is a provider/infra concern; no harness change. Follow-up: provider timing spans. |
 | H12 | fixed | Best-effort writes go through the single FIFO writer per event, so mid-run transcript is persisted as emitted; terminal transition flushes unconditionally with terminal reason. `best_effort_events_preserve_enqueue_order`. |
 | H13 | deferred | Timestamp offset drift is a data-quality issue in stored timestamps; no harness change. Follow-up: normalize offsets at ingestion. |
-| H14 | fixed | `RuntimeExecutionProgress.terminal_reason`; `watch_execution_run` returns `already_terminal` with the final snapshot instead of `not_found`. `terminal_reason_distinguishes_completed_and_failed_runs`. |
+| H14 | fixed | `RuntimeExecutionProgress.terminal_reason`; `watch_execution_run` returns `already_terminal`; `inspect_operations` now falls back to a bounded terminal archive for pruned completed runs instead of `NotFound`. `terminal_reason_distinguishes_completed_and_failed_runs`, `terminal_operation_retention_is_bounded`. |
 | H15 | fixed | Task executions use `execution_run_id` as session identity; parent `task_id` in metadata and rows. `task_session_upsert_uses_execution_run_id_as_session_identity`. |
 | H16 | fixed | Nested tool calls/results carry `parent_operation_id` (ability and delegation paths). `parent_ids_are_added_without_overwriting_nested_attribution`. |
 | H17 | fixed | Strict RFC3339 validation on `after`/`before`; malformed values are rejected with the accepted format instead of dropping the filter. `session_history_tools_list_paginate_read_and_search` (malformed timestamp rejection). |
@@ -413,11 +420,11 @@ build check.
 | N3 | fixed | Connector resolution/attach failures fail reconciliation loudly with server name and cause; unsupported/invalid metadata rejected. `unknown_managed_connector_is_not_started_as_an_external_command`. |
 | N4 | fixed | Wait returns `requested_seconds` and `cap_seconds`; no silent clamping. `wait_returns_queued_signals_before_blocking`. |
 | N5 | fixed | `organization`/`org` accepted as org-scope aliases in `send_notification`. `organization_aliases_select_org_scope`. |
-| N6 | fixed | `read_artifact` accepts `raw=true`, preserving newlines/trailing bytes within the output cap. `raw_artifact_read_preserves_newlines_and_trailing_whitespace`. |
+| N6 | fixed | `fetch_web_page` accepts `raw=true` (no HTML conversion) and supports `text/csv`/`application/csv`; `read_artifact raw=true` preserves newlines. `csv_and_raw_text_content_types_are_returned_without_conversion`, `raw_artifact_read_preserves_newlines_and_trailing_whitespace`. |
 | N7 | fixed | Script description documents decoded dispatch and `ctx.<namespace>.raw(name, args)`; raw dispatch returns the undecoded string. `raw_namespace_dispatch_returns_the_undecoded_string`. |
 | N8 | fixed | `http_request` hidden when `allowed_hosts` is empty. `worker_factory_hides_http_request_without_allowed_hosts`. |
 | N9 | fixed | 8 MiB aggregate typed-input cap, bounded UTF-8 fallback, PDF render bytes included in accounting. `aggregate_typed_input_cap_rejects_oversized_non_utf8_batch`, `pdf_render_bytes_count_against_the_aggregate_inline_budget`. |
-| N10 | fixed | Duplicate `target_step` routes are rejected with a named error; the single-route contract is in the tool description. `route_tool_requires_all_targets_once`. |
+| N10 | fixed | Intra-call duplicates are rejected; cross-call duplicates are dropped by `(routine_run_id, target_step, handoff_digest)` with a warning. `route_tool_requires_all_targets_once`, `duplicate_cross_call_handoffs_are_dropped_for_the_same_run_and_target`. |
 | N11 | fixed | Named QuickJS exception instead of a bare `not a function`. `unknown_namespace_method_reports_the_full_tool_name`. |
 | N12 | fixed | Agent-scoped notification history on the platform, delivery state persisted (`queued`/`delivered`/`failed`/`no_subscription`/`push_unconfigured`), idempotency key `agent-update:<object_id>`. `agent_update_flow` platform tests. |
 | N13 | fixed | Typed `NotificationRequestError` with timeout/status/decode/transport kinds mapped to stable codes and retryability; 10 s timeout. `notification_errors_are_structured`. |
@@ -433,6 +440,43 @@ build check.
 | 4.4 | fixed | Script truncation remains `success: true` with `result.truncated`; spec and CHANGELOG state the contract; callers audited (no caller branched on `success:false` for truncation). `oversized_return_value_is_truncated_with_key_sizes`. |
 | 4.5 | fixed | `session_list` rows keep `task_id` and `execution_run_id`; shape documented in CHANGELOG. `session_history_tools_list_paginate_read_and_search` (truncation + task ids). |
 
+## Third-pass defect ledger
+
+| ID | Status | Change / test |
+|---|---|---|
+| D1 | withdrawn | Secret redaction changed emitted transcript text; removed with H3. |
+| D2 | fixed | Both `failure_code` calls in `run/task.rs` pass `execution_run_id`; `failure_code_reads_the_execution_run_transcript_not_the_parent_task` fails on `b2756a2`. |
+| D3 | fixed | `AgentConfig.wait_budget_seconds` default 1800; budget counts consecutive empty waits only and resets on any update; terminal state is `budget_exhausted`, not `Failed`. `cumulative_wait_budget_marks_the_operation_terminal`, `a_queued_update_resets_the_consecutive_empty_wait_counter`. |
+| D4 | fixed | `McpRuntime::reconcile_mcp` returns `Result`; callers log failures instead of `unwrap()`. |
+| D5 | fixed | Invalid connector manifests are skipped and reported after valid servers reconcile; one bad server no longer blocks the rest. |
+| D6 | withdrawn | The redaction test was removed with D1/H3. |
+| D7 | fixed | PDF render budget reserves only non-routable inputs; routable UTF-8 text no longer suppresses renders. `pdf_render_bytes_count_against_the_aggregate_inline_budget`. |
+| D8 | fixed | `ShellTool::with_timeout_secs` no longer silently clamps; config validation owns the range. |
+| D9 | fixed | `session_list` reports `requested_limit` and `limit_cap` alongside the effective `limit`. `session_history_tools_list_paginate_read_and_search`. |
+| D10 | fixed | Raw artifact truncation hint points at `raw=false` + `start_line`/`line_count`. |
+
 Deployment verification: N18 only. All other rows are source-verified in this branch
 with the tests listed. H11/H13 are recorded as deferred because they are
 provider/infra data-quality concerns, not harness defects.
+
+## Do not touch (second-pass fixes that are correct)
+
+These are guard-tested and must not be reworked by later passes: FIFO best-effort
+transcript writes, durable `SessionStarted`, terminal failure classification,
+per-run task session identity, `parent_operation_id` tagging, `session_read`
+tool-name/runtime-context projection, async signal drain and counts, wait pre-check,
+8 MiB aggregate cap, PDF `read_pdf_pages` fallback, notification history/delivery
+state/typed errors, connector loud failure, configurable shell timeout, `write
+append=true`, `read_artifact raw=true`, `ctx.<ns>.raw()`, org-scope aliases,
+`http_request` allowlist hiding, session-list truncation/task ids, strict RFC3339
+filters, `terminal_reason`/`already_terminal`, bounded ability output, and the
+script truncation envelope.
+
+## Do not
+
+- Do not revert H15 (per-run session identity) to make D2 disappear; fix the reader
+  site to use `execution_run_id`.
+- Do not mark a finding fixed because a description string changed.
+- Do not replace the withdrawn redaction with a reader-side workaround.
+- Do not spawn per-event transcript writers.
+- Do not silently clamp, silently drop a filter, or silently discard a return value.

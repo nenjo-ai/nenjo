@@ -103,7 +103,6 @@ pub use local_runtime::{
 pub use nenjo::{Buffered, ChatDelivery, Streaming};
 pub use request::{ChatDomainActivation, ChatRequest, TaskRequest};
 pub use session::HarnessSessions;
-pub use session::redact_secrets;
 pub use task_runtime::{
     CancellationOutcome, ContinuationOutcome, EnqueueOutcome, TaskContent, TaskExecutionState,
     TaskExecutionTarget, TaskExecutorOutcome, TaskInboxAction, TaskInboxItem, TaskRuntime,

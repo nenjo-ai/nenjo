@@ -220,7 +220,9 @@ struct SessionListFilters {
     after: Option<chrono::DateTime<chrono::Utc>>,
     before: Option<chrono::DateTime<chrono::Utc>>,
     cursor: Option<String>,
+    requested_limit: usize,
     limit: usize,
+    limit_cap: usize,
 }
 
 impl SessionListFilters {
@@ -242,6 +244,12 @@ impl SessionListFilters {
                 .map(str::to_string),
             after: parse_timestamp(args, "after")?,
             before: parse_timestamp(args, "before")?,
+            requested_limit: args
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .map(|value| value as usize)
+                .unwrap_or(default_limit),
+            limit_cap: max_limit,
             cursor: args
                 .get("cursor")
                 .and_then(serde_json::Value::as_str)
@@ -264,6 +272,7 @@ fn listed_sessions<'a>(
         before,
         cursor,
         limit,
+        ..
     } = filters;
     let mut matching: Vec<&SessionRecord> = records
         .iter()
@@ -567,6 +576,8 @@ impl Tool for SessionListTool {
             "next_cursor": next_cursor,
             "truncated": truncated,
             "limit": filters.limit,
+            "requested_limit": filters.requested_limit,
+            "limit_cap": filters.limit_cap,
         });
         Ok(ToolResult::success(output.to_string()))
     }

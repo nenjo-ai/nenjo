@@ -222,6 +222,8 @@ pub enum AsyncOperationStatus {
     Completed,
     Failed,
     Stopped,
+    /// Wait budget for consecutive empty waits was exhausted.
+    BudgetExhausted,
 }
 
 impl AsyncOperationStatus {
@@ -232,6 +234,7 @@ impl AsyncOperationStatus {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
+            Self::BudgetExhausted => "budget_exhausted",
         }
     }
 
@@ -319,6 +322,7 @@ pub enum AsyncOperationSignalKind {
     Completed,
     Failed,
     Stopped,
+    BudgetExhausted,
 }
 
 impl AsyncOperationSignalKind {
@@ -331,6 +335,7 @@ impl AsyncOperationSignalKind {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
+            Self::BudgetExhausted => "budget_exhausted",
         }
     }
 }

@@ -155,6 +155,7 @@ async fn execute_ability_operation<P: ProviderRuntime>(
         cancel.clone(),
         child.runtime.config.max_active_nested_runs,
         child.runtime.config.max_pending_nested_runs,
+        child.runtime.config.wait_budget_seconds,
     );
     child
         .runtime

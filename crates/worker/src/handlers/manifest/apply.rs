@@ -299,8 +299,10 @@ where
                             "Incremental fetch failed, falling back to full refresh"
                         );
                         manifest = store.full_refresh(client).await?;
-                        if let Some(mcp) = mcp {
-                            mcp.reconcile_mcp(&manifest.mcp_servers).await;
+                        if let Some(mcp) = mcp
+                            && let Err(error) = mcp.reconcile_mcp(&manifest.mcp_servers).await
+                        {
+                            warn!(error = %error, "MCP reconciliation reported failures");
                         }
                         source = ManifestApplySource::FullRefresh;
                     }
@@ -329,8 +331,10 @@ where
 
     match resource_type {
         ResourceType::McpServer => {
-            if let Some(mcp) = mcp {
-                mcp.reconcile_mcp(&manifest.mcp_servers).await;
+            if let Some(mcp) = mcp
+                && let Err(error) = mcp.reconcile_mcp(&manifest.mcp_servers).await
+            {
+                warn!(error = %error, "MCP reconciliation reported failures");
             }
         }
         ResourceType::Document => {

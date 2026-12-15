@@ -1165,7 +1165,7 @@ impl ExternalMcpPool {
     /// - New servers are connected.
     pub async fn reconcile(&self, desired: &[McpServerManifest]) -> anyhow::Result<()> {
         let _reconcile_guard = self.reconcile_lock.lock().await;
-        let desired = self.desired_specs(desired)?;
+        let (desired, mut failures) = self.desired_specs(desired);
         let desired_slugs: HashSet<Slug> = desired
             .iter()
             .map(|server| server.manifest.slug.clone())
@@ -1185,8 +1185,7 @@ impl ExternalMcpPool {
             }
         }
 
-        // Connect new or changed servers.
-        let mut failures = Vec::new();
+        // Connect new or changed servers; skip-and-report invalid manifests.
         for spec in desired {
             let server_slug = spec.manifest.slug.clone();
             let existing = {
@@ -1227,8 +1226,23 @@ impl ExternalMcpPool {
         Ok(())
     }
 
-    fn desired_specs(&self, manifests: &[McpServerManifest]) -> anyhow::Result<Vec<ServerSpec>> {
-        manifests.iter().map(resolve_server_spec).collect()
+    fn desired_specs(&self, manifests: &[McpServerManifest]) -> (Vec<ServerSpec>, Vec<String>) {
+        let mut specs = Vec::new();
+        let mut skipped = Vec::new();
+        for manifest in manifests {
+            match resolve_server_spec(manifest) {
+                Ok(spec) => specs.push(spec),
+                Err(error) => {
+                    warn!(
+                        server = %manifest.name,
+                        error = %error,
+                        "Skipping external MCP server; other servers continue to reconcile"
+                    );
+                    skipped.push(format!("{}: {error}", manifest.name));
+                }
+            }
+        }
+        (specs, skipped)
     }
 
     /// Call a tool on a specific server.
@@ -1415,8 +1429,8 @@ impl ExternalMcpPool {
 
 #[async_trait]
 impl crate::handlers::manifest::McpRuntime for ExternalMcpPool {
-    async fn reconcile_mcp(&self, servers: &[McpServerManifest]) {
-        self.reconcile(servers).await.unwrap();
+    async fn reconcile_mcp(&self, servers: &[McpServerManifest]) -> anyhow::Result<()> {
+        self.reconcile(servers).await
     }
 }
 
