@@ -137,6 +137,12 @@ where
         );
         let primary = PrimaryArtifactModel::from(model);
         let current_turn_inputs = collect_current_turn_artifact_inputs(messages);
+        let non_pdf_bytes = inputs
+            .iter()
+            .filter(|input| input.artifact().media_type().essence_str() != "application/pdf")
+            .map(|input| input.artifact().size().bytes())
+            .sum::<u64>();
+        let pdf_inline_budget = MAX_AGGREGATE_INLINE_INPUT_BYTES.saturating_sub(non_pdf_bytes);
         let mut pdfs = self
             .prepare_local_pdfs(
                 inputs,
@@ -144,6 +150,7 @@ where
                 &assignments,
                 ResourceRef::agent(None, Some(agent.slug.as_str())),
                 &current_turn_inputs,
+                pdf_inline_budget,
             )
             .await?;
         let mut routable_inputs = std::mem::take(&mut pdfs.remaining_inputs);
@@ -154,7 +161,12 @@ where
         let mut aggregate_inline_bytes = routable_inputs
             .iter()
             .map(|input| input.artifact().size().bytes())
-            .sum::<u64>();
+            .sum::<u64>()
+            + pdfs
+                .prepared_artifacts
+                .iter()
+                .map(|artifact| artifact.bytes().len() as u64)
+                .sum::<u64>();
         if aggregate_inline_bytes > MAX_AGGREGATE_INLINE_INPUT_BYTES {
             let mut index = 0;
             while aggregate_inline_bytes > MAX_AGGREGATE_INLINE_INPUT_BYTES
@@ -362,6 +374,7 @@ where
         assignments: &ModelAssignmentResolver,
         resource: ResourceRef<'_>,
         current_turn_inputs: &[ArtifactInput],
+        inline_budget: u64,
     ) -> anyhow::Result<LocalPdfPreparation> {
         let mut preparation = LocalPdfPreparation::default();
 
@@ -424,11 +437,23 @@ where
                 ));
             }
 
-            let page_artifacts = derivatives
+            let rendered_bytes = derivatives
                 .rendered_pages
                 .iter()
-                .map(|page| rendered_page_artifact(input.artifact(), page, &self.pdf_config))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|page| page.png.len() as u64)
+                .sum::<u64>();
+            let page_artifacts = if rendered_bytes > inline_budget {
+                context.push_str(&format!(
+                    "\n[Rendered PDF pages omitted: {rendered_bytes} bytes exceeds the remaining inline budget of {inline_budget} bytes; use read_pdf_pages to inspect pages in chunks.]"
+                ));
+                Vec::new()
+            } else {
+                derivatives
+                    .rendered_pages
+                    .iter()
+                    .map(|page| rendered_page_artifact(input.artifact(), page, &self.pdf_config))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             if primary_accepts_page_images(primary, self.providers.as_ref(), &page_artifacts) {
                 let mut image_inputs = Vec::with_capacity(page_artifacts.len());
                 for (reference, bytes, page_number) in page_artifacts {

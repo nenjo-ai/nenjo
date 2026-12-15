@@ -83,6 +83,8 @@ fn session_summary_row(record: &SessionRecord) -> serde_json::Value {
         "title_or_first_prompt": session_label(record),
         "agent": record.agent,
         "project": record.project,
+        "task_id": record.task_id,
+        "execution_run_id": record.execution_run_id,
         "created_at": record.created_at.to_rfc3339(),
         "updated_at": record.updated_at.to_rfc3339(),
         "last_error_summary": record.summary.last_error_summary,
@@ -98,11 +100,25 @@ fn parse_limit(args: &serde_json::Value, default: usize, max: usize) -> usize {
         .max(1)
 }
 
-fn parse_timestamp(args: &serde_json::Value, key: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    args.get(key)
-        .and_then(serde_json::Value::as_str)
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .map(|parsed| parsed.with_timezone(&chrono::Utc))
+fn parse_timestamp(
+    args: &serde_json::Value,
+    key: &str,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, String> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    let Some(value) = value.as_str() else {
+        return Err(format!(
+            "'{key}' must be an RFC3339 timestamp with a timezone offset, for example 2026-12-15T09:00:00Z"
+        ));
+    };
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|parsed| Some(parsed.with_timezone(&chrono::Utc)))
+        .map_err(|_| {
+            format!(
+                "'{key}' must be an RFC3339 timestamp with a timezone offset, got '{value}'; for example 2026-12-15T09:00:00Z"
+            )
+        })
 }
 
 fn parse_kind(args: &serde_json::Value) -> Option<nenjo_sessions::SessionKind> {
@@ -208,8 +224,12 @@ struct SessionListFilters {
 }
 
 impl SessionListFilters {
-    fn from_args(args: &serde_json::Value, default_limit: usize, max_limit: usize) -> Self {
-        Self {
+    fn from_args(
+        args: &serde_json::Value,
+        default_limit: usize,
+        max_limit: usize,
+    ) -> Result<Self, String> {
+        Ok(Self {
             kind: parse_kind(args),
             status: parse_status(args),
             agent: args
@@ -220,14 +240,14 @@ impl SessionListFilters {
                 .get("project")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string),
-            after: parse_timestamp(args, "after"),
-            before: parse_timestamp(args, "before"),
+            after: parse_timestamp(args, "after")?,
+            before: parse_timestamp(args, "before")?,
             cursor: args
                 .get("cursor")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string),
             limit: parse_limit(args, default_limit, max_limit),
-        }
+        })
     }
 }
 
@@ -529,7 +549,11 @@ impl Tool for SessionListTool {
                 "unknown session status: {other}"
             )));
         }
-        let filters = SessionListFilters::from_args(&args, LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT);
+        let filters = match SessionListFilters::from_args(&args, LIST_DEFAULT_LIMIT, LIST_MAX_LIMIT)
+        {
+            Ok(filters) => filters,
+            Err(error) => return Ok(invalid_arguments(&error)),
+        };
 
         let records = self.backend.list_sessions().await?;
         let (page, next_cursor) = listed_sessions(&records, &filters);

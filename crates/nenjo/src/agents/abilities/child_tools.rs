@@ -32,7 +32,7 @@ struct AskAbilityParentTool {
 
 pub(super) struct FinishAbilityTool;
 
-#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum AbilityFinishStatus {
     Completed,

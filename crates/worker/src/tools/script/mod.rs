@@ -110,7 +110,9 @@ impl ScriptTool {
              add `tool` plus the tool's error message while keeping any partial `content`. \
              Namespace keys are the full dispatched tool names (for example \
              `ctx.mcp.mcp_get_accounts`); `ctx.<namespace>.list()` returns callable tools with \
-             their schemas and `ctx.list()` enumerates both namespaces. `ctx.log(...)` streams \
+             their schemas and `ctx.list()` enumerates both namespaces. Use \
+             `ctx.<namespace>.raw(toolName, args)` when you need the raw JSON string instead \
+             of the decoded envelope. `ctx.log(...)` streams \
              progress notes. Fan out with `Promise.all`, branch on results, and `return` a \
              JSON-serializable summary object — the return value is the tool result. Dispatch \
              surface: {dispatch_sections}. Scripts default to a 30s wall-clock budget (maximum \
@@ -565,6 +567,19 @@ mod tests {
             "unexpected error: {:?}",
             result.error
         );
+    }
+
+    #[tokio::test]
+    async fn raw_namespace_dispatch_returns_the_undecoded_string() {
+        let tool = script_tool(vec![FakeTool::echo("mcp_test__echo")], vec![]);
+        let result = run_script(
+            &tool,
+            "return await ctx.mcp.raw('mcp_test__echo', { value: 42 });",
+        )
+        .await;
+        assert!(result.success, "unexpected error: {:?}", result.error);
+        let value = envelope_of(&result);
+        assert!(value["result"].as_str().unwrap().contains("42"));
     }
 
     #[tokio::test]

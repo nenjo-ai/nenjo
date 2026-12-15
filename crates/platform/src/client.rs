@@ -439,6 +439,34 @@ pub struct NotificationSessionListQuery {
     pub offset: Option<i64>,
 }
 
+/// Typed failure from a notification HTTP call.
+#[derive(Debug)]
+pub struct NotificationRequestError {
+    pub kind: NotificationRequestErrorKind,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationRequestErrorKind {
+    Timeout,
+    NotFound,
+    Status(u16),
+    Decode,
+    Transport,
+}
+
+impl std::fmt::Display for NotificationRequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "notification request failed ({:?}): {}",
+            self.kind, self.detail
+        )
+    }
+}
+
+impl std::error::Error for NotificationRequestError {}
+
 #[derive(Debug, Clone, serde::Serialize, Default)]
 /// Query parameters for listing persisted notifications.
 pub struct NotificationListQuery {
@@ -1240,6 +1268,14 @@ impl PlatformManifestClient {
             .header("X-API-Key", &self.api_key)
             .send_with_platform_retry()
             .await
+            .map_err(|error| NotificationRequestError {
+                kind: if error.is_timeout() {
+                    NotificationRequestErrorKind::Timeout
+                } else {
+                    NotificationRequestErrorKind::Transport
+                },
+                detail: error.to_string(),
+            })
             .context("failed to list notifications")?;
 
         match response.status() {
@@ -1247,7 +1283,15 @@ impl PlatformManifestClient {
                 .json::<NotificationMessagePage>()
                 .await
                 .context("failed to decode notification list results"),
-            status => bail!("notification list failed with status {status}"),
+            status => Err(NotificationRequestError {
+                kind: if status == StatusCode::NOT_FOUND {
+                    NotificationRequestErrorKind::NotFound
+                } else {
+                    NotificationRequestErrorKind::Status(status.as_u16())
+                },
+                detail: format!("notification list failed with status {status}"),
+            }
+            .into()),
         }
     }
 
@@ -1277,6 +1321,14 @@ impl PlatformManifestClient {
             .header("X-API-Key", &self.api_key)
             .send_with_platform_retry()
             .await
+            .map_err(|error| NotificationRequestError {
+                kind: if error.is_timeout() {
+                    NotificationRequestErrorKind::Timeout
+                } else {
+                    NotificationRequestErrorKind::Transport
+                },
+                detail: error.to_string(),
+            })
             .context("failed to search notification recipients")?;
 
         match response.status() {
@@ -1284,7 +1336,15 @@ impl PlatformManifestClient {
                 .json::<serde_json::Value>()
                 .await
                 .context("failed to decode notification recipients"),
-            status => bail!("notification recipient search failed with status {status}"),
+            status => Err(NotificationRequestError {
+                kind: if status == StatusCode::NOT_FOUND {
+                    NotificationRequestErrorKind::NotFound
+                } else {
+                    NotificationRequestErrorKind::Status(status.as_u16())
+                },
+                detail: format!("notification recipient search failed with status {status}"),
+            }
+            .into()),
         }
     }
 

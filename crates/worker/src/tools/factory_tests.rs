@@ -596,7 +596,10 @@ async fn worker_factory_skill_mcp_proxy_requires_skill_activation() {
         metadata: serde_json::Value::Null,
     };
     let external_mcp = Arc::new(crate::external_mcp::ExternalMcpPool::new());
-    external_mcp.reconcile(std::slice::from_ref(&server)).await;
+    external_mcp
+        .reconcile(std::slice::from_ref(&server))
+        .await
+        .unwrap();
     let registry = Arc::new(crate::skills::SkillRegistry::default());
     registry.reconcile(&[skill], &[]);
 
@@ -697,7 +700,10 @@ async fn worker_factory_resolves_assigned_mcp_server_by_canonical_slug() {
         }),
     };
     let external_mcp = Arc::new(crate::external_mcp::ExternalMcpPool::new());
-    external_mcp.reconcile(std::slice::from_ref(&server)).await;
+    external_mcp
+        .reconcile(std::slice::from_ref(&server))
+        .await
+        .unwrap();
     let security = SecurityPolicy::with_workspace_dir(config.workspace_dir.clone());
     let auth_provider = Arc::new(WorkerAuthProvider::load_or_create(root.join("crypto")).unwrap());
     let platform = test_platform_services(&config, auth_provider);
@@ -2214,6 +2220,8 @@ async fn session_history_tools_list_paginate_read_and_search() {
     let page: serde_json::Value = serde_json::from_str(&result.output.text_content()).unwrap();
     assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
     assert!(page["next_cursor"].is_string());
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["limit"], 1);
     let cursor = page["next_cursor"].as_str().unwrap().to_string();
 
     // Pagination resumes without overlap or loss.
@@ -2232,6 +2240,22 @@ async fn session_history_tools_list_paginate_read_and_search() {
         .map(|row| row["session_id"].as_str().unwrap())
         .collect();
     assert!(listed_ids.contains(&unrelated_session.to_string().as_str()));
+
+    // Invalid timestamps are rejected instead of silently dropping the filter.
+    let invalid = tool("session_list")
+        .execute(serde_json::json!({ "after": "2026-12-01T03:00:" }))
+        .await
+        .unwrap();
+    assert!(!invalid.success);
+    assert!(
+        invalid
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("RFC3339"),
+        "{:?}",
+        invalid.error
+    );
 
     // Kind filter.
     let result = tool("session_list")
@@ -2404,6 +2428,7 @@ async fn session_read_projects_tool_names_and_runtime_context() {
                     turn_id: None,
                     payload: SessionTranscriptEventPayload::ToolCalls {
                         parent_tool_name: None,
+                        parent_operation_id: None,
                         tool_names: vec!["list_models".to_string()],
                         text_preview: Some("{}".to_string()),
                     },
@@ -2606,6 +2631,7 @@ async fn session_search_finds_errored_tool_calls_by_status() {
                             turn_id: None,
                             payload: SessionTranscriptEventPayload::ToolResult {
                                 parent_tool_name: None,
+                                parent_operation_id: None,
                                 tool_name: "shell".to_string(),
                                 success,
                                 output_preview: if success { Some(text.clone()) } else { None },

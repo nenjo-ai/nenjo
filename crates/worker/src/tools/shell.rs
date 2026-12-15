@@ -339,6 +339,7 @@ where
     skill_runtime: Arc<SkillRuntimeState>,
     description: String,
     initial_wait: Duration,
+    timeout_secs: u64,
     admission: Option<AdmissionPool>,
 }
 
@@ -355,15 +356,23 @@ where
         runtime: Arc<R>,
         skill_runtime: Arc<SkillRuntimeState>,
     ) -> Self {
-        let description = build_shell_description(&security.workspace_dir);
+        let description = build_shell_description(&security, SHELL_TIMEOUT_SECS);
         Self {
             security,
             runtime,
             skill_runtime,
             description,
             initial_wait: SHELL_INITIAL_WAIT,
+            timeout_secs: SHELL_TIMEOUT_SECS,
             admission: None,
         }
+    }
+
+    /// Override the wall-clock timeout for one shell command.
+    pub fn with_timeout_secs(mut self, timeout_secs: u64) -> Self {
+        self.timeout_secs = timeout_secs.clamp(1, 3600);
+        self.description = build_shell_description(&self.security, self.timeout_secs);
+        self
     }
 
     /// Share process capacity across all shell tools assembled by one worker.
@@ -380,7 +389,7 @@ where
 }
 
 /// Build the shell tool description with OS-specific guidance detected at startup.
-fn build_shell_description(working_directory: &std::path::Path) -> String {
+fn build_shell_description(security: &SecurityPolicy, timeout_secs: u64) -> String {
     // Detect OS name and version via `uname -sr` (works on macOS and Linux).
     // Fall back to the Rust compile-time target OS if the command fails.
     let os_label = std::process::Command::new("uname")
@@ -400,6 +409,14 @@ fn build_shell_description(working_directory: &std::path::Path) -> String {
         "sed in-place edits use the standard syntax: `sed -i 's/old/new/' file`. "
     };
 
+    let blocked = if security.blocked_commands.is_empty() {
+        "No executables are blocked by the compatibility policy.".to_string()
+    } else {
+        format!(
+            "Blocked executables under the compatibility policy: {}. `command -v` does not bypass this policy.",
+            security.blocked_commands.join(", ")
+        )
+    };
     format!(
         "Execute a shell command in the scoped working directory. \
         The process already starts in: {}. Use relative paths; do not prefix commands with \
@@ -407,12 +424,14 @@ fn build_shell_description(working_directory: &std::path::Path) -> String {
         each stream truncated at 1MB. Do not add `2>&1` or pipe through `head` solely to \
         collect or limit output. \
         Commands that remain running become asynchronous shell operations; use the controls \
-        returned by the tool to inspect, wait for, or stop them. \
+        returned by the tool to inspect, wait for, or stop them. The wall-clock timeout is \
+        {timeout_secs}s. \
         Environment: {os_label}. \
         {sed_note}\
-        Output redirections (> and >>) are blocked by policy — use write to create or \
-        replace files instead. Prefer read + write over sed/awk for file edits.",
-        working_directory.display()
+        Output redirections (> and >>) are blocked by policy — use write (with append=true) to \
+        create, replace, or append files instead. {blocked} Prefer read + write over sed/awk \
+        for file edits.",
+        security.workspace_dir.display()
     )
 }
 
@@ -526,7 +545,7 @@ where
         };
         process._admission = admission;
         let started_at = Instant::now();
-        let timeout_deadline = started_at + Duration::from_secs(SHELL_TIMEOUT_SECS);
+        let timeout_deadline = started_at + Duration::from_secs(self.timeout_secs);
         let async_runtime = self
             .runtime
             .supports_long_running()
@@ -545,7 +564,7 @@ where
             Ok(ShellWait::DeadlineReached) => {
                 let Some(async_runtime) = async_runtime else {
                     let output = process.terminate().await.ok();
-                    return Ok(shell_timeout_result(output.as_ref()));
+                    return Ok(shell_timeout_result(output.as_ref(), self.timeout_secs));
                 };
                 let operation_id = format!(
                     "shell_{}",
@@ -569,12 +588,14 @@ where
                 process.activate(handle.clone()).await;
                 let background_command = command.to_owned();
                 let background_handle = handle.clone();
+                let timeout_secs = self.timeout_secs;
                 let join = tokio::spawn(async move {
                     finish_async_shell(
                         process,
                         background_handle,
                         background_command,
                         timeout_deadline,
+                        timeout_secs,
                     )
                     .await;
                 });
@@ -619,6 +640,7 @@ async fn finish_async_shell(
     handle: AsyncOperationHandle,
     command: String,
     timeout_deadline: Instant,
+    timeout_secs: u64,
 ) {
     match process.wait_until(timeout_deadline).await {
         Ok(ShellWait::Exited(status)) => match process.finish().await {
@@ -643,10 +665,17 @@ async fn finish_async_shell(
             let output = process.terminate().await.ok();
             handle
                 .fail_with_output(
-                    format!("Shell command timed out after {SHELL_TIMEOUT_SECS}s and was killed"),
-                    output
-                        .as_ref()
-                        .map(|output| shell_execution_output(&command, None, output)),
+                    format!("Shell command timed out after {timeout_secs}s and was killed"),
+                    output.as_ref().map(|output| {
+                        json!({
+                            "command": command,
+                            "stdout": output.stdout,
+                            "stderr": output.stderr,
+                            "partial": true,
+                            "timeout_secs": timeout_secs,
+                            "hint": "Partial output is retained; inspect the operation or rerun with a narrower command.",
+                        })
+                    }),
                 )
                 .await;
         }
@@ -695,14 +724,16 @@ fn shell_execution_error(error: impl std::fmt::Display) -> ToolResult {
     }
 }
 
-fn shell_timeout_result(output: Option<&RenderedShellOutput>) -> ToolResult {
+fn shell_timeout_result(output: Option<&RenderedShellOutput>, timeout_secs: u64) -> ToolResult {
     let output = output.map_or_else(
-        || json!({ "stdout": "", "stderr": "", "partial": true }),
+        || json!({ "stdout": "", "stderr": "", "partial": true, "timeout_secs": timeout_secs }),
         |output| {
             json!({
                 "stdout": output.stdout,
                 "stderr": output.stderr,
                 "partial": true,
+                "timeout_secs": timeout_secs,
+                "hint": "Partial output is retained; rerun with a narrower command if more output is needed.",
             })
         },
     );
@@ -710,7 +741,7 @@ fn shell_timeout_result(output: Option<&RenderedShellOutput>) -> ToolResult {
         success: false,
         output: output.to_string().into(),
         error: Some(format!(
-            "Command timed out after {SHELL_TIMEOUT_SECS}s and was killed; partial output is retained"
+            "Command timed out after {timeout_secs}s and was killed; partial output is retained"
         )),
     }
 }
@@ -789,6 +820,24 @@ mod tests {
             tool.description()
                 .contains(&std::env::temp_dir().display().to_string())
         );
+        assert!(tool.description().contains("wall-clock timeout is 60s"));
+        assert!(tool.description().contains("write (with append=true)"));
+    }
+
+    #[test]
+    fn shell_description_lists_blocked_executables_and_timeout_override() {
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            workspace_dir: std::env::temp_dir(),
+            blocked_commands: vec!["rm".into(), "sudo".into()],
+            ..SecurityPolicy::default()
+        });
+        let tool = ShellTool::new(security, test_runtime()).with_timeout_secs(15);
+        let description = tool.description();
+        assert!(description.contains("wall-clock timeout is 15s"));
+        assert!(description.contains("Blocked executables"));
+        assert!(description.contains("rm, sudo"));
+        assert!(description.contains("`command -v` does not bypass"));
     }
 
     #[test]

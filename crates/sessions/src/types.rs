@@ -149,11 +149,13 @@ pub enum SessionTranscriptEventPayload {
     },
     ToolCalls {
         parent_tool_name: Option<String>,
+        parent_operation_id: Option<String>,
         tool_names: Vec<String>,
         text_preview: Option<String>,
     },
     ToolResult {
         parent_tool_name: Option<String>,
+        parent_operation_id: Option<String>,
         tool_name: String,
         success: bool,
         output_preview: Option<String>,

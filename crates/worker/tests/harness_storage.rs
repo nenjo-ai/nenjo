@@ -238,6 +238,7 @@ async fn worker_session_runtime_persists_harness_events_under_state_events() {
             agent_name: Some("test-agent".to_string()),
             tool_name: None,
             parent_tool_name: None,
+            parent_operation_id: None,
             ability_name: None,
             target_agent_id: None,
             target_agent_name: None,

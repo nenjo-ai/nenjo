@@ -38,6 +38,8 @@ impl FileWriteTool {
 struct FileWriteArgs {
     path: String,
     content: String,
+    #[serde(default)]
+    append: bool,
 }
 
 #[async_trait]
@@ -51,9 +53,9 @@ impl Tool for FileWriteTool {
     }
 
     fn description(&self) -> &str {
-        "Create or completely replace a file in the scoped workspace, creating parent \
-        directories when needed. The supplied content becomes the entire file; use edit \
-        for a precise change to an existing file."
+        "Create, replace, or append to a file in the scoped workspace, creating parent \
+        directories when needed. The supplied content becomes the entire file unless \
+        append=true; use edit for a precise change to an existing file."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -67,6 +69,10 @@ impl Tool for FileWriteTool {
                 "content": {
                     "type": "string",
                     "description": "Exact text to write to the file. Arrays, objects, numbers, booleans, and null are rejected."
+                },
+                "append": {
+                    "type": "boolean",
+                    "description": "Append content to an existing file instead of replacing it. Creates the file when absent."
                 }
             },
             "required": ["path", "content"],
@@ -75,7 +81,11 @@ impl Tool for FileWriteTool {
     }
 
     async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
-        let FileWriteArgs { path, content } = serde_json::from_value(args)
+        let FileWriteArgs {
+            path,
+            content,
+            append,
+        } = serde_json::from_value(args)
             .map_err(|error| anyhow::anyhow!("Invalid write arguments: {error}"))?;
 
         if content.len() > MAX_FILE_MUTATION_BYTES {
@@ -138,6 +148,14 @@ impl Tool for FileWriteTool {
         let content_len = content.len();
         let write_result = tokio::task::spawn_blocking(move || {
             let parent = open_workspace_parent(&workspace_root, &target, true)?;
+            if append {
+                use std::io::Write as _;
+                let mut options = cap_std::fs::OpenOptions::new();
+                options.create(true).append(true);
+                let mut file = parent.dir.open_with(&parent.file_name, &options)?;
+                file.write_all(content.as_bytes())?;
+                return Ok(());
+            }
             atomic_replace_file_at(
                 &parent.dir,
                 std::path::Path::new(&parent.file_name),
@@ -150,7 +168,11 @@ impl Tool for FileWriteTool {
         match write_result {
             Ok(()) => Ok(ToolResult {
                 success: true,
-                output: format!("Written {content_len} bytes to {path}").into(),
+                output: format!(
+                    "{} {content_len} bytes to {path}",
+                    if append { "Appended" } else { "Written" }
+                )
+                .into(),
                 error: None,
             }),
             Err(e) => Ok(ToolResult {
@@ -275,6 +297,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(content, "deep");
+    }
+
+    #[tokio::test]
+    async fn file_write_append_preserves_existing_content() {
+        let temp = tempfile::tempdir().unwrap();
+        let tool = FileWriteTool::new(test_security(temp.path().to_path_buf()));
+        std::fs::write(temp.path().join("notes.txt"), "first\n").unwrap();
+
+        let result = tool
+            .execute(json!({"path": "notes.txt", "content": "second\n", "append": true}))
+            .await
+            .unwrap();
+        assert!(result.success, "{:?}", result.error);
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("notes.txt")).unwrap(),
+            "first\nsecond\n"
+        );
     }
 
     #[tokio::test]

@@ -407,6 +407,16 @@ fn install_context<'js>(
                         JSON.parse(await dispatch(meta.name, JSON.stringify(args ?? null)));
                 }
                 ns.list = () => entries;
+                ns.raw = async (name, args) => {
+                    const meta = entries.find((entry) => entry.name === name);
+                    if (!meta) {
+                        const names = entries.map((entry) => entry.name).join(", ");
+                        throw new TypeError(
+                            `ctx.${nsName}.raw("${name}") is not a tool; available: ${names}`
+                        );
+                    }
+                    return await dispatch(meta.name, JSON.stringify(args ?? null));
+                };
                 const nearest = (name) => {
                     let best = null;
                     for (const meta of entries) {

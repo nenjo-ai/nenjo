@@ -54,6 +54,8 @@ pub struct TraceEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_operation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ability_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_agent_id: Option<Uuid>,

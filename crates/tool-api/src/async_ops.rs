@@ -52,6 +52,12 @@ pub struct AsyncControlResult<T> {
     /// Actual elapsed seconds for a wait that returned without updates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_seconds: Option<u64>,
+    /// Requested wait duration before cap enforcement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_seconds: Option<u64>,
+    /// Maximum wait duration accepted by the runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_seconds: Option<u64>,
 }
 
 impl<T> AsyncControlResult<T> {
@@ -68,6 +74,8 @@ impl<T> AsyncControlResult<T> {
             open_operations: None,
             matched_operations: None,
             elapsed_seconds: None,
+            requested_seconds: None,
+            cap_seconds: None,
         }
     }
 
@@ -79,6 +87,8 @@ impl<T> AsyncControlResult<T> {
             open_operations: None,
             matched_operations: None,
             elapsed_seconds: None,
+            requested_seconds: None,
+            cap_seconds: None,
         }
     }
 
@@ -96,7 +106,16 @@ impl<T> AsyncControlResult<T> {
             open_operations: Some(open_operations),
             matched_operations: Some(matched_operations),
             elapsed_seconds: Some(elapsed_seconds),
+            requested_seconds: None,
+            cap_seconds: None,
         }
+    }
+
+    /// Attach the requested duration and runtime cap to an empty wait.
+    pub fn with_wait_cap(mut self, requested_seconds: u64, cap_seconds: u64) -> Self {
+        self.requested_seconds = Some(requested_seconds);
+        self.cap_seconds = Some(cap_seconds);
+        self
     }
 }
 
@@ -388,7 +407,7 @@ pub fn wait_operations_parameters_schema() -> serde_json::Value {
     json!({
         "type": "object",
         "properties": {
-            "seconds": {"type": "integer", "minimum": 1, "maximum": 30},
+            "seconds": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Requested wait seconds. Values above 30 are capped at 30; the result reports requested_seconds and cap_seconds."},
             "kind": operation_kind_schema(),
             "reason": {"type": "string"}
         },

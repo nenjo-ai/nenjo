@@ -322,7 +322,7 @@ where
                 limit: Some(10),
             })
             .await
-            .map_err(notification_error)?;
+            .map_err(|error| notification_error(error, NotificationCall::RecipientLookup))?;
         let recipients = response
             .as_array()
             .context("notification recipient search response was not an array")?;
@@ -416,39 +416,72 @@ fn notification_error_json(code: &str, retryable: bool, hint: &str) -> String {
     .to_string()
 }
 
-fn notification_error(error: anyhow::Error) -> anyhow::Error {
-    let text = format!("{error:#}").to_ascii_lowercase();
-    let (code, retryable, hint) = if text.contains("timed out") || text.contains("timeout") {
-        (
+#[derive(Debug, Clone, Copy)]
+enum NotificationCall {
+    RecipientLookup,
+    List,
+    Send,
+}
+
+fn notification_error(error: anyhow::Error, call: NotificationCall) -> anyhow::Error {
+    use crate::client::{NotificationRequestError, NotificationRequestErrorKind};
+    let typed = error.downcast_ref::<NotificationRequestError>();
+    let (code, retryable, hint) = match (typed.map(|typed| typed.kind), call) {
+        (Some(NotificationRequestErrorKind::Timeout), NotificationCall::RecipientLookup) => (
             "recipient_lookup_timeout",
             true,
             "Retry the lookup; the platform did not respond within 10s.",
-        )
-    } else if text.contains("was not found") || text.contains("not found") {
-        (
+        ),
+        (Some(NotificationRequestErrorKind::Timeout), _) => (
+            "notification_request_timeout",
+            true,
+            "Retry the request; the platform did not respond within 10s.",
+        ),
+        (Some(NotificationRequestErrorKind::NotFound), NotificationCall::RecipientLookup) => (
             "recipient_lookup_failed",
             false,
             "Call search_notification_recipients to list valid handles, then retry with an exact handle.",
-        )
-    } else if text.contains("sink is not available") {
-        (
+        ),
+        (Some(NotificationRequestErrorKind::NotFound), _) => (
+            "notification_not_found",
+            false,
+            "Check the notification id or agent slug.",
+        ),
+        (Some(NotificationRequestErrorKind::Status(_)), _) => (
+            "notification_request_failed",
+            true,
+            "The platform rejected the request; retry after checking the agent and notification ids.",
+        ),
+        (Some(NotificationRequestErrorKind::Decode), _) => (
+            "notification_response_invalid",
+            true,
+            "The platform response did not match the notification contract; retry.",
+        ),
+        (Some(NotificationRequestErrorKind::Transport), _) => (
+            "notification_transport_failed",
+            true,
+            "The worker could not reach the platform; retry after connectivity recovers.",
+        ),
+        (None, NotificationCall::Send) => (
             "sink_unavailable",
             true,
             "The local worker response sink is unavailable; retry after the worker reconnects.",
-        )
-    } else {
-        (
-            "delivery_unknown",
+        ),
+        (None, _) => (
+            "notification_request_failed",
             true,
-            "The platform did not confirm delivery; retry and check list_notifications for the notification id.",
-        )
+            "The platform did not confirm the request; retry and check list_notifications.",
+        ),
     };
     anyhow::anyhow!(notification_error_json(code, retryable, hint))
 }
 
 fn normalize_recipient_handle(value: &str) -> Option<String> {
     let handle = value.trim().trim_start_matches('@').to_ascii_lowercase();
-    (!handle.is_empty()).then_some(handle)
+    if handle.is_empty() || matches!(handle.as_str(), "organization" | "org") {
+        return None;
+    }
+    Some(handle)
 }
 
 fn notification_recipient_summaries(recipients: serde_json::Value) -> Result<serde_json::Value> {
@@ -548,7 +581,7 @@ where
                         },
                     )
                     .await
-                    .map_err(notification_error)?;
+                    .map_err(|error| notification_error(error, NotificationCall::List))?;
                 notification_recipient_summaries(recipients)?
             }
             NotificationToolKind::ListNotifications => {
@@ -568,7 +601,7 @@ where
                         before: args.before,
                     })
                     .await
-                    .map_err(notification_error)?;
+                    .map_err(|error| notification_error(error, NotificationCall::List))?;
                 serde_json::to_value(self.backend.notification_list_summary(page).await?)?
             }
             NotificationToolKind::SendNotification => {
@@ -605,7 +638,10 @@ where
                     )
                     .await?;
                 let sink = self.backend.notification_sink.as_ref().ok_or_else(|| {
-                    notification_error(anyhow::anyhow!("notification sink is not available"))
+                    notification_error(
+                        anyhow::anyhow!("notification sink is not available"),
+                        NotificationCall::Send,
+                    )
                 })?;
                 let recipient_handle = args
                     .recipient_handle
@@ -943,18 +979,48 @@ mod tests {
     }
 
     #[test]
+    fn organization_aliases_select_org_scope() {
+        assert_eq!(normalize_recipient_handle("organization"), None);
+        assert_eq!(normalize_recipient_handle("@ORG"), None);
+        assert_eq!(normalize_recipient_handle("@Casey"), Some("casey".into()));
+    }
+
+    #[test]
     fn notification_errors_are_structured() {
-        let timeout = notification_error(anyhow::anyhow!("request timed out"));
+        use crate::client::{NotificationRequestError, NotificationRequestErrorKind};
+
+        let timeout = notification_error(
+            anyhow::Error::new(NotificationRequestError {
+                kind: NotificationRequestErrorKind::Timeout,
+                detail: "request timed out".into(),
+            }),
+            NotificationCall::RecipientLookup,
+        );
         let value: serde_json::Value = serde_json::from_str(&timeout.to_string()).unwrap();
         assert_eq!(value["code"], "recipient_lookup_timeout");
         assert_eq!(value["retryable"], true);
 
-        let missing = notification_error(anyhow::anyhow!(
-            "notification recipient @casey was not found"
-        ));
+        let missing = notification_error(
+            anyhow::Error::new(NotificationRequestError {
+                kind: NotificationRequestErrorKind::NotFound,
+                detail: "recipient not found".into(),
+            }),
+            NotificationCall::RecipientLookup,
+        );
         let value: serde_json::Value = serde_json::from_str(&missing.to_string()).unwrap();
         assert_eq!(value["code"], "recipient_lookup_failed");
         assert_eq!(value["retryable"], false);
+
+        let unrelated_404 = notification_error(
+            anyhow::Error::new(NotificationRequestError {
+                kind: NotificationRequestErrorKind::NotFound,
+                detail: "notification list 404".into(),
+            }),
+            NotificationCall::List,
+        );
+        let value: serde_json::Value = serde_json::from_str(&unrelated_404.to_string()).unwrap();
+        assert_eq!(value["code"], "notification_not_found");
+        assert_ne!(value["code"], "recipient_lookup_failed");
     }
 
     #[tokio::test]

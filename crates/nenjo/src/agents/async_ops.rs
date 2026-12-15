@@ -228,11 +228,26 @@ pub struct AsyncOpInspection {
     pub(crate) transcript_delta: Option<Vec<AsyncOperationTranscriptEvent>>,
 }
 
+pub(crate) const WAIT_CAP_SECONDS: u64 = 30;
+pub(crate) const WAIT_BUDGET_SECONDS: u64 = 300;
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct WaitBudgetExhausted {
+    pub(crate) operation_id: String,
+    pub(crate) waited_seconds: u64,
+    pub(crate) budget_seconds: u64,
+    pub(crate) terminal_reason: &'static str,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct AsyncOpWaitResult {
+    pub(crate) requested_seconds: u64,
+    pub(crate) cap_seconds: u64,
     pub(crate) elapsed_seconds: u64,
     pub(crate) woken_by: &'static str,
     pub(crate) updates: Vec<AsyncOpSignalDigest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) budget_exhausted: Option<WaitBudgetExhausted>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -332,6 +347,7 @@ struct AsyncOperation {
     signals: Mutex<VecDeque<AsyncOpSignal>>,
     latest_output: Mutex<Option<Value>>,
     transcript: Mutex<TranscriptState>,
+    wait_seconds: AtomicU64,
     inbox_tx: mpsc::Sender<String>,
     cancel: CancellationToken,
 }
@@ -705,6 +721,7 @@ impl AsyncOpManager {
             signals: Mutex::new(VecDeque::new()),
             latest_output: Mutex::new(None),
             transcript: Mutex::new(TranscriptState::default()),
+            wait_seconds: AtomicU64::new(0),
             inbox_tx,
             cancel: self.inner.cancel.child_token(),
         });
@@ -918,9 +935,42 @@ impl AsyncOpManager {
     }
 
     pub(crate) async fn wait(&self, seconds: u64, filter: AsyncOpWaitFilter) -> AsyncOpWaitResult {
-        let seconds = seconds.clamp(1, 30);
+        let requested_seconds = seconds;
+        let seconds = seconds.clamp(1, WAIT_CAP_SECONDS);
         let started = Instant::now();
         let deadline = started + std::time::Duration::from_secs(seconds);
+        let selected = self
+            .select_operations_internal(Vec::new(), filter.kind, filter.control)
+            .await;
+        let mut budget_exhausted = None;
+        for operation in &selected {
+            let total = operation.wait_seconds.fetch_add(seconds, Ordering::Relaxed) + seconds;
+            if total > WAIT_BUDGET_SECONDS {
+                let handle = AsyncOpHandle {
+                    manager: self.clone(),
+                    operation: operation.clone(),
+                };
+                handle
+                    .complete(
+                        AsyncOpSignal::Failed {
+                            error: format!(
+                                "wait_budget_exhausted: operation {} exceeded the {}s cumulative wait budget after {}s",
+                                operation.id, WAIT_BUDGET_SECONDS, total
+                            ),
+                            output: None,
+                        },
+                        None,
+                    )
+                    .await;
+                budget_exhausted = Some(WaitBudgetExhausted {
+                    operation_id: operation.id.to_string(),
+                    waited_seconds: total,
+                    budget_seconds: WAIT_BUDGET_SECONDS,
+                    terminal_reason: "wait_budget_exhausted",
+                });
+                break;
+            }
+        }
         let mut changes = self.inner.change_tx.subscribe();
         let updates = loop {
             let updates = self.drain_signals(filter.clone()).await;
@@ -943,9 +993,12 @@ impl AsyncOpManager {
         };
         let woken_by = classify_wake(&updates);
         AsyncOpWaitResult {
+            requested_seconds,
+            cap_seconds: WAIT_CAP_SECONDS,
             elapsed_seconds: started.elapsed().as_secs(),
             woken_by,
             updates,
+            budget_exhausted,
         }
     }
 
@@ -982,6 +1035,14 @@ impl AsyncOpManager {
             }
         }
         count
+    }
+
+    /// Drain currently queued signals for a wait filter without waiting.
+    pub(crate) async fn drain_signals_now(
+        &self,
+        filter: AsyncOpWaitFilter,
+    ) -> Vec<AsyncOpSignalDigest> {
+        self.drain_signals(filter).await
     }
 
     pub(crate) async fn matching_count(
@@ -2228,6 +2289,36 @@ mod tests {
             event,
             AsyncOpSignal::Completed { summary, .. } if summary == "done"
         )));
+    }
+
+    #[tokio::test]
+    async fn cumulative_wait_budget_marks_the_operation_terminal() {
+        let manager = AsyncOpManager::new();
+        let _started = manager.start(shell_request("shell-1"), None).await;
+        {
+            let operations = manager.inner.operations.lock().await;
+            let operation = operations.values().next().expect("operation");
+            operation.wait_seconds.store(299, Ordering::Relaxed);
+        }
+
+        let result = manager
+            .wait(
+                30,
+                AsyncOpWaitFilter::control(AsyncControl::Wait, Some(AsyncOpKind::Shell)),
+            )
+            .await;
+
+        let exhausted = result.budget_exhausted.expect("budget exhausted");
+        assert_eq!(exhausted.operation_id, "shell-1");
+        assert_eq!(exhausted.budget_seconds, WAIT_BUDGET_SECONDS);
+        assert_eq!(exhausted.terminal_reason, "wait_budget_exhausted");
+        assert!(exhausted.waited_seconds > WAIT_BUDGET_SECONDS);
+        let operations = manager.inner.operations.lock().await;
+        let operation = operations.values().next().expect("operation");
+        assert_eq!(
+            operation.lifecycle.lock().await.status(),
+            AsyncOpStatus::Failed
+        );
     }
 
     #[tokio::test]

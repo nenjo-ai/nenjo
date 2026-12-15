@@ -32,12 +32,17 @@ pub(super) fn spawn_ability_event_bridge(
 fn parent_event(mut event: TurnEvent, call_id: &str) -> Option<TurnEvent> {
     match &mut event {
         TurnEvent::ToolCallStart {
-            parent_tool_name, ..
+            parent_tool_name,
+            parent_operation_id,
+            ..
         }
         | TurnEvent::ToolCallEnd {
-            parent_tool_name, ..
+            parent_tool_name,
+            parent_operation_id,
+            ..
         } => {
             parent_tool_name.get_or_insert_with(|| call_id.to_string());
+            parent_operation_id.get_or_insert_with(|| call_id.to_string());
         }
         TurnEvent::ModelRequestStarted { parent_call_id, .. }
         | TurnEvent::ModelRequestCompleted { parent_call_id, .. } => {
@@ -207,10 +212,13 @@ mod tests {
             let event = TurnEvent::ToolCallStart {
                 batch_id: "batch".into(),
                 parent_tool_name: existing.clone(),
+                parent_operation_id: None,
                 calls: Vec::new(),
             };
             let Some(TurnEvent::ToolCallStart {
-                parent_tool_name, ..
+                parent_tool_name,
+                parent_operation_id,
+                ..
             }) = parent_event(event, "ability")
             else {
                 panic!("tool start was dropped")
@@ -219,6 +227,7 @@ mod tests {
                 parent_tool_name.as_deref(),
                 Some(existing.as_deref().unwrap_or("ability"))
             );
+            assert_eq!(parent_operation_id.as_deref(), Some("ability"));
         }
     }
 

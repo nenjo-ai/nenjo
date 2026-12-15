@@ -256,6 +256,42 @@ fn ability_messages<P: ProviderRuntime>(
     messages
 }
 
+/// Final ability output cap; oversized results become a bounded summary that
+/// states the work completed instead of dropping it.
+const MAX_ABILITY_FINAL_OUTPUT_BYTES: usize = 256 * 1024;
+
+fn bounded_ability_output(
+    summary: &str,
+    result: serde_json::Value,
+    completed: bool,
+) -> serde_json::Value {
+    let terminal_reason = if completed { "completed" } else { "failed" };
+    let candidate = serde_json::json!({
+        "summary": summary,
+        "result": result,
+        "terminal_reason": terminal_reason,
+    });
+    let Ok(encoded) = serde_json::to_vec(&candidate) else {
+        return candidate;
+    };
+    if encoded.len() <= MAX_ABILITY_FINAL_OUTPUT_BYTES {
+        return candidate;
+    }
+    let preview = truncate(&candidate["result"].to_string(), 2_000);
+    serde_json::json!({
+        "summary": summary,
+        "result": null,
+        "truncated": true,
+        "result_bytes": encoded.len(),
+        "result_preview": preview,
+        "terminal_reason": if completed {
+            "completed_output_truncated"
+        } else {
+            "failed_output_truncated"
+        },
+    })
+}
+
 /// Keep the operation registry and parent completion event consistent on every exit.
 async fn complete_ability_operation<P: ProviderRuntime>(
     operation: &AbilityOperation<P>,
@@ -264,10 +300,12 @@ async fn complete_ability_operation<P: ProviderRuntime>(
     let (signal, success, final_output) = match result {
         Ok(finish) => {
             let summary = truncate(&finish.summary, 500);
-            let output = Some(serde_json::json!({
-                "summary": finish.summary,
-                "result": finish.result,
-            }));
+            let completed = finish.status == AbilityFinishStatus::Completed;
+            let output = Some(bounded_ability_output(
+                &finish.summary,
+                finish.result.unwrap_or(serde_json::Value::Null),
+                completed,
+            ));
             let (signal, success) = match finish.status {
                 AbilityFinishStatus::Completed => (
                     AsyncOpSignal::Completed {
@@ -323,4 +361,22 @@ fn next_ability_operation_id(ability_id: &str) -> AsyncOpId {
     let slug = crate::Slug::derive_with_fallback(ability_id, "ability");
     let sequence = ABILITY_OPERATION_COUNTER.fetch_add(1, Ordering::Relaxed);
     AsyncOpId::new(format!("ability_{slug}_{sequence}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_ability_output_reports_completion_without_dropping_the_signal() {
+        let output = bounded_ability_output(
+            "finished",
+            serde_json::json!({ "blob": "x".repeat(MAX_ABILITY_FINAL_OUTPUT_BYTES + 1) }),
+            true,
+        );
+        assert_eq!(output["truncated"], true);
+        assert_eq!(output["terminal_reason"], "completed_output_truncated");
+        assert!(output["result"].is_null());
+        assert!(output["result_bytes"].as_u64().unwrap() > MAX_ABILITY_FINAL_OUTPUT_BYTES as u64);
+    }
 }

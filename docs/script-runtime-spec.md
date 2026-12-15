@@ -55,6 +55,10 @@ executor. Return value reaches the model as a `{result, log}` envelope
 serialized return exceeds the cap, the engine discards the full value but
 returns a truncation summary in `result`: `{truncated: true, original_bytes,
 cap_bytes, top_level_key_count, top_level_keys: [{key, bytes}], hint}`.
+The tool result remains `success: true` because the script itself completed;
+consumers must branch on `result.truncated`, not on the tool failure flag.
+`ctx.<namespace>.raw(toolName, args)` returns the raw dispatched JSON string
+when a script needs the undecoded envelope.
 
 ## Async-operation lifecycle
 

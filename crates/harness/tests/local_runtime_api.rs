@@ -175,6 +175,7 @@ async fn file_session_runtime_persists_sessions_transcripts_and_traces() {
                 agent_name: Some("agent".to_string()),
                 tool_name: None,
                 parent_tool_name: None,
+                parent_operation_id: None,
                 ability_name: None,
                 target_agent_id: None,
                 target_agent_name: None,
@@ -653,6 +654,7 @@ async fn search_indexes_tool_results_and_session_titles() {
         session_id,
         SessionTranscriptEventPayload::ToolResult {
             parent_tool_name: None,
+            parent_operation_id: None,
             tool_name: "read".to_string(),
             success: true,
             output_preview: Some("the magic word is lantern".to_string()),

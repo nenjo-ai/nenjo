@@ -13,6 +13,7 @@ use nenjo_sessions::{
     SessionTransition, SessionUpsert, SessionWriteOutcome, TaskSessionUpsert, TokenUsage,
     TraceEvent, TracePhase, TranscriptQuery,
 };
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -807,9 +808,11 @@ pub fn transcript_payloads_from_turn_event(
         nenjo::TurnEvent::ToolCallStart {
             batch_id: _,
             parent_tool_name,
+            parent_operation_id,
             calls,
         } => vec![SessionTranscriptEventPayload::ToolCalls {
             parent_tool_name: parent_tool_name.clone(),
+            parent_operation_id: parent_operation_id.clone(),
             tool_names: calls.iter().map(|call| call.tool_name.clone()).collect(),
             text_preview: calls
                 .iter()
@@ -818,11 +821,13 @@ pub fn transcript_payloads_from_turn_event(
         }],
         nenjo::TurnEvent::ToolCallEnd {
             parent_tool_name,
+            parent_operation_id,
             tool_name,
             result,
             ..
         } => vec![SessionTranscriptEventPayload::ToolResult {
             parent_tool_name: parent_tool_name.clone(),
+            parent_operation_id: parent_operation_id.clone(),
             tool_name: tool_name.clone(),
             success: result.success,
             output_preview: Some(preview(&result.output.text_content())),
@@ -923,6 +928,7 @@ pub fn trace_events_from_turn_event(
         nenjo::TurnEvent::ToolCallStart {
             batch_id,
             parent_tool_name,
+            parent_operation_id,
             calls,
         } => calls
             .iter()
@@ -940,6 +946,7 @@ pub fn trace_events_from_turn_event(
                     }),
                     TraceEventFields {
                         parent_tool_name: parent_tool_name.clone(),
+                        parent_operation_id: parent_operation_id.clone(),
                         tool_args: Some(call.tool_args.clone()),
                         ..TraceEventFields::default()
                     },
@@ -949,6 +956,7 @@ pub fn trace_events_from_turn_event(
         nenjo::TurnEvent::ToolCallEnd {
             batch_id,
             parent_tool_name,
+            parent_operation_id,
             tool_call_id,
             tool_name,
             tool_args,
@@ -966,6 +974,7 @@ pub fn trace_events_from_turn_event(
             }),
             TraceEventFields {
                 parent_tool_name: parent_tool_name.clone(),
+                parent_operation_id: parent_operation_id.clone(),
                 tool_args: Some(tool_args.clone()),
                 error_preview: result.error.as_deref().map(preview),
                 ..TraceEventFields::default()
@@ -1205,6 +1214,7 @@ fn trace_event(
         agent_name: context.agent_name.clone(),
         tool_name,
         parent_tool_name: rich.parent_tool_name,
+        parent_operation_id: rich.parent_operation_id,
         ability_name: rich.ability_name,
         target_agent_id: rich.target_agent_id,
         target_agent_name: rich.target_agent_name,
@@ -1222,6 +1232,7 @@ fn trace_event(
 #[derive(Default)]
 struct TraceEventFields {
     parent_tool_name: Option<String>,
+    parent_operation_id: Option<String>,
     ability_name: Option<String>,
     target_agent_id: Option<Uuid>,
     target_agent_name: Option<String>,
@@ -1233,11 +1244,45 @@ struct TraceEventFields {
 }
 
 fn preview(value: &str) -> String {
+    let redacted = redact_secrets(value);
     let mut out = String::new();
-    for ch in value.chars().take(PREVIEW_CHAR_LIMIT) {
+    for ch in redacted.chars().take(PREVIEW_CHAR_LIMIT) {
         out.push(ch);
     }
     out
+}
+
+/// Replace secret-shaped tokens with a stable fingerprint reference.
+pub fn redact_secrets(value: &str) -> String {
+    value
+        .split_whitespace()
+        .map(|token| {
+            let trimmed = token.trim_matches(|c: char| {
+                matches!(
+                    c,
+                    ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}' | '"' | '\''
+                )
+            });
+            let lower = trimmed.to_ascii_lowercase();
+            let secret_shaped = trimmed.len() >= 20
+                && (lower.starts_with("sk-")
+                    || lower.starts_with("ghp_")
+                    || lower.starts_with("gho_")
+                    || lower.starts_with("xoxb-")
+                    || lower.starts_with("xoxp-")
+                    || lower.starts_with("akia")
+                    || lower.starts_with("bearer")
+                    || lower.starts_with("eyj")
+                    || (trimmed.len() >= 32 && trimmed.chars().all(|c| c.is_ascii_alphanumeric())));
+            if secret_shaped {
+                let digest = Sha256::digest(trimmed.as_bytes());
+                format!("[secret:{:x}]", digest)
+            } else {
+                token.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn conversation_message_kind(message: &ConversationMessage) -> &'static str {
@@ -1729,6 +1774,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallStart {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: Some("ability.review".to_string()),
+                parent_operation_id: Some("call-ability".to_string()),
                 calls: vec![nenjo::agents::ToolCall {
                     tool_call_id: Some("call-1".to_string()),
                     tool_name: "search".to_string(),

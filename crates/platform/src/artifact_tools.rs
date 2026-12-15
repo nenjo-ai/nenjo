@@ -325,6 +325,9 @@ struct ReadArtifactArgs {
     start_line: usize,
     #[serde(default = "default_line_count")]
     line_count: usize,
+    /// Return the full raw text instead of line-numbered bounded output.
+    #[serde(default)]
+    raw: bool,
 }
 
 /// Select whether an artifact should be read as bounded text or handed to the
@@ -386,7 +389,7 @@ where
     }
 
     fn description(&self) -> &str {
-        "Read an organization artifact. Automatic view returns bounded lines for text (default 500, maximum 2000 lines per call; use start_line to continue) and a typed immutable artifact input for model inspection of images, documents, audio, or video. Text view requires UTF-8 textual media. A catalog path resolves the current revision; an artifact ID selects one immutable revision."
+        "Read an organization artifact. Automatic view returns bounded lines for text (default 500, maximum 2000 lines per call; use start_line to continue) and a typed immutable artifact input for model inspection of images, documents, audio, or video. Set raw=true to return full UTF-8 text with newlines preserved. Text view requires UTF-8 textual media. A catalog path resolves the current revision; an artifact ID selects one immutable revision."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -482,7 +485,18 @@ where
             .await?;
         let contents = std::str::from_utf8(materialized.bytes())
             .context("artifact declares textual content but is not valid UTF-8")?;
-        let rendered = render_artifact_lines(contents, args.start_line, args.line_count)?;
+        let rendered = if args.raw {
+            let mut raw = contents.to_string();
+            if raw.len() > MAX_OUTPUT_BYTES {
+                raw.truncate(raw.floor_char_boundary(MAX_OUTPUT_BYTES));
+                raw.push_str(&format!(
+                    "\n... [raw output bounded at {MAX_OUTPUT_BYTES} bytes; use start_line/line_count for narrower reads]"
+                ));
+            }
+            raw
+        } else {
+            render_artifact_lines(contents, args.start_line, args.line_count)?
+        };
         Ok(ToolResult {
             success: true,
             output: format!("{header}---\n{rendered}").into(),

@@ -365,6 +365,7 @@ async fn failed_ability_tool_call_emits_a_recoverable_running_signal() {
         &TurnEvent::ToolCallEnd {
             batch_id: "batch_1".into(),
             parent_tool_name: None,
+            parent_operation_id: None,
             tool_call_id: Some("call_1".into()),
             tool_name: "configure_routine".into(),
             tool_args: "{}".into(),

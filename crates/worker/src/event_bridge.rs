@@ -231,6 +231,7 @@ pub fn turn_event_to_stream_events(
             batch_id,
             parent_tool_name,
             calls,
+            ..
         } => calls
             .iter()
             .map(|call| StreamEvent::ToolCallStarted {
@@ -261,6 +262,7 @@ pub fn turn_event_to_stream_events(
             tool_args,
             result,
             metadata,
+            ..
         } => {
             let output_text = result.output.text_content();
             vec![StreamEvent::ToolCallCompleted {
@@ -531,6 +533,7 @@ pub fn summarize_turn_event(event: &nenjo::TurnEvent) -> String {
             batch_id,
             parent_tool_name,
             calls,
+            ..
         } => format!(
             "tool_call_start(batch={batch_id}, parent={}, tools=[{}], count={})",
             parent_tool_name.as_deref().unwrap_or("-"),
@@ -1089,6 +1092,7 @@ pub fn turn_event_to_workflow_step_response(
             batch_id,
             parent_tool_name,
             calls,
+            ..
         } => Some(execution_workflow_step_response(
             &workflow_context,
             scoped_child_event_type(context, "tool", "step_started"),
@@ -1177,6 +1181,7 @@ pub fn turn_event_to_workflow_step_response(
             tool_args,
             result,
             metadata,
+            ..
         } => Some(execution_workflow_step_response(
             &workflow_context,
             if result.success {
@@ -1667,6 +1672,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallEnd {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: None,
+                parent_operation_id: None,
                 tool_call_id: Some("call-1".to_string()),
                 tool_name: "list_models".to_string(),
                 tool_args: "{}".to_string(),
@@ -1800,6 +1806,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallStart {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: None,
+                parent_operation_id: None,
                 calls: vec![nenjo::agents::ToolCall {
                     tool_call_id: Some("call-1".to_string()),
                     tool_name: "web_search".to_string(),
@@ -1828,6 +1835,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallEnd {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: None,
+                parent_operation_id: None,
                 tool_call_id: Some("call-1".to_string()),
                 tool_name: "web_search".to_string(),
                 tool_args: "{}".to_string(),
@@ -1876,6 +1884,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallStart {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: None,
+                parent_operation_id: None,
                 calls: vec![nenjo::agents::ToolCall {
                     tool_call_id: Some("call-1".to_string()),
                     tool_name: "web_search".to_string(),
@@ -1898,6 +1907,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallEnd {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: None,
+                parent_operation_id: None,
                 tool_call_id: Some("call-1".to_string()),
                 tool_name: "web_search".to_string(),
                 tool_args: "{}".to_string(),
@@ -1929,6 +1939,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallStart {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: None,
+                parent_operation_id: None,
                 calls: vec![nenjo::agents::ToolCall {
                     tool_call_id: Some("call-1".to_string()),
                     tool_name: "write".to_string(),
@@ -2045,6 +2056,7 @@ mod tests {
                 event: nenjo::TurnEvent::ToolCallStart {
                     batch_id: "batch-1".to_string(),
                     parent_tool_name: None,
+                    parent_operation_id: None,
                     calls: vec![nenjo::agents::ToolCall {
                         tool_call_id: Some("call-1".to_string()),
                         tool_name: "write".to_string(),
@@ -2087,6 +2099,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallStart {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: None,
+                parent_operation_id: None,
                 calls: vec![nenjo::agents::ToolCall {
                     tool_call_id: Some("call-1".to_string()),
                     tool_name: "write".to_string(),
@@ -2127,6 +2140,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallEnd {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: None,
+                parent_operation_id: None,
                 tool_call_id: Some("call-1".to_string()),
                 tool_name: "write".to_string(),
                 tool_args: long.clone(),
@@ -2196,6 +2210,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallStart {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: None,
+                parent_operation_id: None,
                 calls: vec![nenjo::agents::ToolCall {
                     tool_call_id: Some("call-1".to_string()),
                     tool_name: "write".to_string(),
@@ -2217,6 +2232,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallEnd {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: None,
+                parent_operation_id: None,
                 tool_call_id: Some("call-1".to_string()),
                 tool_name: "write".to_string(),
                 tool_args: "{}".to_string(),
@@ -2371,6 +2387,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallEnd {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: None,
+                parent_operation_id: None,
                 tool_call_id: Some("call-1".to_string()),
                 tool_name: "tool".to_string(),
                 tool_args: "{}".to_string(),
@@ -2414,6 +2431,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallEnd {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: None,
+                parent_operation_id: None,
                 tool_call_id: Some("call-1".to_string()),
                 tool_name: "search_knowledge".to_string(),
                 tool_args: r#"{"pack":"pkg:core","query":"agents"}"#.to_string(),
@@ -2470,6 +2488,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallEnd {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: None,
+                parent_operation_id: None,
                 tool_call_id: Some("call-1".to_string()),
                 tool_name: "search_knowledge".to_string(),
                 tool_args: r#"{"pack":"pkg:core","query":"workflow"}"#.to_string(),
@@ -2543,6 +2562,7 @@ mod tests {
             &nenjo::TurnEvent::ToolCallEnd {
                 batch_id: "batch-1".to_string(),
                 parent_tool_name: None,
+                parent_operation_id: None,
                 tool_call_id: Some("call-1".to_string()),
                 tool_name: "shell".to_string(),
                 tool_args: r#"{"command":"cargo test"}"#.to_string(),

@@ -106,6 +106,8 @@ pub struct RuntimeExecutionProgress {
     pub active_steps: usize,
     pub remaining_steps: usize,
     pub failed_attempts: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<String>,
     pub event: RuntimeExecutionEvent,
 }
 
@@ -117,6 +119,14 @@ struct RuntimeExecutionWatchStarted {
     operation: AsyncOperationStartReceipt,
     execution_run_id: Uuid,
     progress: RuntimeExecutionProgress,
+}
+
+fn terminal_reason(status: RuntimeExecutionStatus) -> String {
+    match status {
+        RuntimeExecutionStatus::Completed => "completed".to_string(),
+        RuntimeExecutionStatus::Failed => "failed".to_string(),
+        RuntimeExecutionStatus::Running => "running".to_string(),
+    }
 }
 
 impl RuntimeExecutionProgress {
@@ -356,6 +366,7 @@ struct LocalTaskExecutionState {
 impl LocalTaskExecutionState {
     fn snapshot(&self, event: RuntimeExecutionEvent) -> RuntimeExecutionProgress {
         let terminal = self.status.is_terminal();
+        let terminal_reason = terminal.then(|| terminal_reason(self.status));
         RuntimeExecutionProgress {
             execution_run_id: self.execution_run_id,
             routine: self.label.clone(),
@@ -365,6 +376,7 @@ impl LocalTaskExecutionState {
             active_steps: usize::from(self.status == RuntimeExecutionStatus::Running),
             remaining_steps: usize::from(!terminal),
             failed_attempts: 0,
+            terminal_reason,
             event,
         }
     }
@@ -659,6 +671,10 @@ impl LocalRoutineExecutionState {
             active_steps: self.active.len(),
             remaining_steps,
             failed_attempts: self.failed_attempts,
+            terminal_reason: self
+                .status
+                .is_terminal()
+                .then(|| terminal_reason(self.status)),
             event,
         }
     }
@@ -758,12 +774,13 @@ pub async fn start_runtime_execution_watch<W: RuntimeExecutionWatcher + Clone + 
     )?;
     let initial = subscription.initial;
     if initial.status.is_terminal() {
-        return Err(watch_unavailable(
-            "already_terminal",
-            &format!(
-                "execution {execution_run_id} is already terminal; runtime watches only follow active runs"
-            ),
-        ));
+        return Ok(json!({
+            "result_type": "already_terminal",
+            "execution_run_id": execution_run_id,
+            "status": initial.status,
+            "terminal_reason": terminal_reason(initial.status),
+            "progress": initial,
+        }));
     }
 
     let sequence = WATCH_OPERATION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -871,6 +888,16 @@ mod tests {
     use crate::tools::AsyncOperationKind;
     use std::collections::HashMap;
     use std::sync::Mutex as StdMutex;
+
+    #[test]
+    fn terminal_reason_distinguishes_completed_and_failed_runs() {
+        assert_eq!(
+            terminal_reason(RuntimeExecutionStatus::Completed),
+            "completed"
+        );
+        assert_eq!(terminal_reason(RuntimeExecutionStatus::Failed), "failed");
+        assert_eq!(terminal_reason(RuntimeExecutionStatus::Running), "running");
+    }
 
     #[derive(Default)]
     struct MockTaskSource {

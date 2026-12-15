@@ -246,6 +246,7 @@ where
                     self.runtime.clone(),
                     skill_runtime.clone(),
                 )
+                .with_timeout_secs(self.config.shell.timeout_secs)
                 .with_admission_pool(self.shell_admission.clone()),
             ),
             Arc::new(FileReadTool::new(security.clone())),

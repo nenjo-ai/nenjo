@@ -401,7 +401,7 @@ mod tests {
             serde_json::from_str(&result.output.text_content()).unwrap();
         assert_eq!(
             envelope["result"]["keys"],
-            json!(["runtime_test__read_file", "list"]),
+            json!(["runtime_test__read_file", "list", "raw"]),
             "harness tool must not appear in ctx.runtime"
         );
         assert_eq!(envelope["result"]["hasSpawn"], json!(false));

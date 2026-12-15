@@ -3096,7 +3096,8 @@ Original user message: {{ chat.message }}
         let external_mcp = Arc::new(ExternalMcpPool::new());
         external_mcp
             .reconcile(std::slice::from_ref(&mcp_server))
-            .await;
+            .await
+            .unwrap();
 
         let (model_requests, model_responses) = scripted_model(vec![
             tool_call_response(ToolCall {

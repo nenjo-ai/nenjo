@@ -44,7 +44,7 @@ pub async fn handle_package_graph_changed(
         .context("failed to reload runtime manifest after package graph update")?;
     let argument_bindings = crate::assembly::load_platform_package_argument_bindings(&ctx.config)
         .context("failed to load platform package argument bindings")?;
-    ctx.external_mcp.reconcile(&manifest.mcp_servers).await;
+    ctx.external_mcp.reconcile(&manifest.mcp_servers).await?;
     ctx.skill_registry
         .reconcile(&manifest.skills, &manifest.hooks);
     ctx.harness

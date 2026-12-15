@@ -984,7 +984,7 @@ fn agent_browser_server_policy() -> ServerPolicy {
     }
 }
 
-fn resolve_server_spec(manifest: &McpServerManifest) -> Option<ServerSpec> {
+fn resolve_server_spec(manifest: &McpServerManifest) -> anyhow::Result<ServerSpec> {
     resolve_server_spec_with(manifest, || {
         which::which("agent-browser").map_err(|error| error.to_string())
     })
@@ -993,9 +993,9 @@ fn resolve_server_spec(manifest: &McpServerManifest) -> Option<ServerSpec> {
 fn resolve_server_spec_with(
     manifest: &McpServerManifest,
     find_agent_browser: impl FnOnce() -> Result<std::path::PathBuf, String>,
-) -> Option<ServerSpec> {
+) -> anyhow::Result<ServerSpec> {
     match managed_connector(&manifest.metadata) {
-        ManagedConnector::None => Some(ServerSpec {
+        ManagedConnector::None => Ok(ServerSpec {
             manifest: manifest.clone(),
             runtime: ServerRuntime::Manifest,
             policy: ServerPolicy::STANDARD,
@@ -1009,7 +1009,10 @@ fn resolve_server_spec_with(
                         %error,
                         "Agent Browser connector is installed but the agent-browser CLI is not available on PATH"
                     );
-                    return None;
+                    anyhow::bail!(
+                        "managed connector '{}' is configured but agent-browser is unavailable: {error}",
+                        manifest.name
+                    );
                 }
             };
             let mut manifest = manifest.clone();
@@ -1021,27 +1024,23 @@ fn resolve_server_spec_with(
                 "core".to_string(),
             ]);
             manifest.url = None;
-            Some(ServerSpec {
+            Ok(ServerSpec {
                 manifest,
                 runtime: ServerRuntime::AgentBrowser,
                 policy: agent_browser_server_policy(),
             })
         }
         ManagedConnector::Unsupported(connector) => {
-            warn!(
-                server = %manifest.name,
-                %connector,
-                "MCP manifest declares an unsupported managed connector"
+            anyhow::bail!(
+                "MCP manifest '{}' declares unsupported managed connector '{connector}'",
+                manifest.name
             );
-            None
         }
         ManagedConnector::Invalid(reason) => {
-            warn!(
-                server = %manifest.name,
-                %reason,
-                "MCP manifest declares invalid managed connector metadata"
+            anyhow::bail!(
+                "MCP manifest '{}' declares invalid managed connector metadata: {reason}",
+                manifest.name
             );
-            None
         }
     }
 }
@@ -1164,9 +1163,9 @@ impl ExternalMcpPool {
     /// - Servers not in `desired` are shut down (dropped).
     /// - Unchanged servers are kept; changed definitions reconnect.
     /// - New servers are connected.
-    pub async fn reconcile(&self, desired: &[McpServerManifest]) {
+    pub async fn reconcile(&self, desired: &[McpServerManifest]) -> anyhow::Result<()> {
         let _reconcile_guard = self.reconcile_lock.lock().await;
-        let desired = self.desired_specs(desired);
+        let desired = self.desired_specs(desired)?;
         let desired_slugs: HashSet<Slug> = desired
             .iter()
             .map(|server| server.manifest.slug.clone())
@@ -1187,6 +1186,7 @@ impl ExternalMcpPool {
         }
 
         // Connect new or changed servers.
+        let mut failures = Vec::new();
         for spec in desired {
             let server_slug = spec.manifest.slug.clone();
             let existing = {
@@ -1211,15 +1211,24 @@ impl ExternalMcpPool {
                     warn!(
                         server = %server_slug,
                         error = %e,
-                        "Failed to connect MCP server — skipping"
+                        "Failed to connect MCP server"
                     );
+                    failures.push(format!("{server_slug}: {e}"));
                 }
             }
         }
+        if !failures.is_empty() {
+            anyhow::bail!(
+                "failed to connect {} external MCP server(s): {}",
+                failures.len(),
+                failures.join("; ")
+            );
+        }
+        Ok(())
     }
 
-    fn desired_specs(&self, manifests: &[McpServerManifest]) -> Vec<ServerSpec> {
-        manifests.iter().filter_map(resolve_server_spec).collect()
+    fn desired_specs(&self, manifests: &[McpServerManifest]) -> anyhow::Result<Vec<ServerSpec>> {
+        manifests.iter().map(resolve_server_spec).collect()
     }
 
     /// Call a tool on a specific server.
@@ -1407,7 +1416,7 @@ impl ExternalMcpPool {
 #[async_trait]
 impl crate::handlers::manifest::McpRuntime for ExternalMcpPool {
     async fn reconcile_mcp(&self, servers: &[McpServerManifest]) {
-        self.reconcile(servers).await;
+        self.reconcile(servers).await.unwrap();
     }
 }
 
@@ -1460,7 +1469,9 @@ mod tests {
         let manifest = fixture_manifest(&script, "error-server");
         let pool = Arc::new(ExternalMcpPool::new());
 
-        pool.reconcile(std::slice::from_ref(&manifest)).await;
+        pool.reconcile(std::slice::from_ref(&manifest))
+            .await
+            .unwrap();
         let tools = pool
             .tools_for_agent(std::slice::from_ref(&manifest.slug), None, "test-agent")
             .await;
@@ -1539,7 +1550,7 @@ mod tests {
         };
         let pool = Arc::new(ExternalMcpPool::new());
 
-        pool.reconcile(std::slice::from_ref(&server)).await;
+        pool.reconcile(std::slice::from_ref(&server)).await.unwrap();
 
         let tools = pool
             .tools_for_agent(std::slice::from_ref(&server.slug), None, "test-agent")
@@ -1625,7 +1636,7 @@ mod tests {
             }
         });
 
-        assert!(resolve_server_spec_with(&manifest, || unreachable!()).is_none());
+        assert!(resolve_server_spec_with(&manifest, || unreachable!()).is_err());
     }
 
     #[test]
@@ -1637,7 +1648,7 @@ mod tests {
             }
         });
 
-        assert!(resolve_server_spec_with(&manifest, || unreachable!()).is_none());
+        assert!(resolve_server_spec_with(&manifest, || unreachable!()).is_err());
     }
 
     #[test]
