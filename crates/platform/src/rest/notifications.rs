@@ -22,7 +22,7 @@ pub fn notification_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "list_notifications".into(),
-            description: "List recent notification messages visible to you. Use limit and before for pagination.".into(),
+            description: "List notification messages. Omit agent to list your received inbox; pass agent to list updates that agent sent across chat, task, and notification sessions, optionally filtered by source_session_id. Use limit and before for pagination.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -30,6 +30,14 @@ pub fn notification_tools() -> Vec<ToolSpec> {
                     "before": {
                         "type": "string",
                         "description": "Optional RFC3339 timestamp cursor. Returns notifications older than this timestamp."
+                    },
+                    "agent": {
+                        "type": "string",
+                        "description": "Optional agent slug. When set, lists updates authored by that agent regardless of recipient channel type."
+                    },
+                    "source_session_id": {
+                        "type": "string",
+                        "description": "Optional source session UUID filter for agent-authored updates."
                     }
                 },
                 "additionalProperties": false
@@ -38,7 +46,7 @@ pub fn notification_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "send_notification".into(),
-            description: "Send a push notification from this agent. Use recipient_handle for a specific user, otherwise the notification is sent to the organization. Use title to label the notification conversation so recipients can tell what it is about.".into(),
+            description: "Send a push notification from this agent. Use recipient_handle for a specific user, otherwise the notification is sent to the organization. Use title to label the notification conversation so recipients can tell what it is about. Returns notification_id, scope, recipient, and delivery (queued means the platform accepted it; delivery state can change after push).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

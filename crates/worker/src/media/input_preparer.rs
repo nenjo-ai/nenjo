@@ -34,6 +34,9 @@ use crate::tools::platform_payload::PlatformPayloadEncoder;
 type WorkerMaterializer = PlatformArtifactMaterializer<PlatformPayloadEncoder>;
 type WorkerAnalyzer = ProviderArtifactAnalyzer<Arc<ModelProviderRegistry>>;
 
+/// Aggregate inline cap for typed artifact inputs in one model request.
+const MAX_AGGREGATE_INLINE_INPUT_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Worker-scoped preparer using authenticated platform materialization and
 /// the canonical assignment/transport routers.
 pub struct WorkerArtifactInputPreparer {
@@ -148,6 +151,58 @@ where
         let mut tool_backed_text_inputs = Vec::new();
         let artifact_reads_available = ManifestAccessPolicy::new(agent.platform_scopes.clone())
             .can_read_resource(ScopeResource::Artifacts);
+        let mut aggregate_inline_bytes = routable_inputs
+            .iter()
+            .map(|input| input.artifact().size().bytes())
+            .sum::<u64>();
+        if aggregate_inline_bytes > MAX_AGGREGATE_INLINE_INPUT_BYTES {
+            let mut index = 0;
+            while aggregate_inline_bytes > MAX_AGGREGATE_INLINE_INPUT_BYTES
+                && index < routable_inputs.len()
+            {
+                if artifact_reads_available
+                    && routable_inputs[index]
+                        .artifact()
+                        .media_type()
+                        .is_utf8_text()
+                {
+                    let input = routable_inputs.remove(index);
+                    let size = input.artifact().size().bytes();
+                    aggregate_inline_bytes = aggregate_inline_bytes.saturating_sub(size);
+                    warn!(
+                        artifact = %input.artifact().id(),
+                        size_bytes = size,
+                        aggregate_limit_bytes = MAX_AGGREGATE_INLINE_INPUT_BYTES,
+                        "Routing a UTF-8 artifact through bounded reads to satisfy the aggregate typed-input cap"
+                    );
+                    tool_backed_text_inputs.push(ToolBackedTextInput {
+                        input,
+                        max_inline_bytes: MAX_AGGREGATE_INLINE_INPUT_BYTES,
+                    });
+                } else {
+                    index += 1;
+                }
+            }
+            if aggregate_inline_bytes > MAX_AGGREGATE_INLINE_INPUT_BYTES {
+                let largest = routable_inputs
+                    .iter()
+                    .max_by_key(|input| input.artifact().size().bytes());
+                let (artifact, size) = match largest {
+                    Some(input) => (
+                        input.artifact().id().to_string(),
+                        input.artifact().size().bytes(),
+                    ),
+                    None => ("<none>".to_string(), 0),
+                };
+                anyhow::bail!(
+                    "typed artifact inputs still total {} bytes after routing UTF-8 artifacts, exceeding the {} byte aggregate inline cap; largest remaining artifact {} ({} bytes). Use bounded artifact reads (view='text', start_line/line_count) or assign an analyzer capability.",
+                    aggregate_inline_bytes,
+                    MAX_AGGREGATE_INLINE_INPUT_BYTES,
+                    artifact,
+                    size
+                );
+            }
+        }
         let route = loop {
             match ArtifactInputRoute::resolve(
                 &primary,
@@ -937,6 +992,56 @@ mod tests {
                         .contains("Do not describe these artifacts as inaccessible")
             })
         }));
+    }
+
+    #[tokio::test]
+    async fn aggregate_typed_input_cap_rejects_oversized_non_utf8_batch() {
+        let bytes: Arc<[u8]> = Arc::from(vec![0u8; 9 * 1024 * 1024]);
+        let reference = ArtifactRef::new(
+            ArtifactId::parse(Uuid::new_v4()).unwrap(),
+            Sha256Digest::parse(&format!("sha256:{:x}", Sha256::digest(&bytes))).unwrap(),
+            MediaType::parse("application/octet-stream").unwrap(),
+            ArtifactSize::new(bytes.len() as u64),
+        );
+        let materializer = Arc::new(TestMaterializer {
+            reference: reference.clone(),
+            bytes,
+            calls: AtomicUsize::new(0),
+        });
+        let messages = vec![ConversationMessage::chat(
+            ChatMessage::user("Inspect this blob").with_artifacts(vec![ArtifactInput::new(
+                reference.clone(),
+                ArtifactInputSource::UserAttachment,
+            )]),
+        )];
+        let manifests = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ModelProviderRegistry::new(Default::default()));
+        let preparer = ArtifactInputPreparerCore::new(
+            Uuid::new_v4(),
+            materializer.clone(),
+            manifests.path().to_path_buf(),
+            registry,
+            TestAnalyzer {
+                calls: Arc::new(AtomicUsize::new(0)),
+                usage: TokenUsage::default(),
+            },
+            PdfConfig::default(),
+        );
+        let mut text_model = model();
+        text_model.model_provider = "vllm".into();
+        text_model.model = "nemotron-3-super".into();
+        text_model.input_modalities = vec![ModelModality::Text];
+        let mut artifact_reader = agent();
+        artifact_reader.platform_scopes = vec!["artifacts:read".into()];
+
+        let error = preparer
+            .prepare(&messages, &artifact_reader, &text_model)
+            .await
+            .expect_err("aggregate cap should reject the batch");
+        let text = format!("{error:#}");
+        assert!(text.contains("aggregate inline cap"), "{text}");
+        assert!(text.contains(&reference.id().to_string()), "{text}");
+        assert_eq!(materializer.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

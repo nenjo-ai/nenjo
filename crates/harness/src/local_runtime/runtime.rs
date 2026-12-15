@@ -10,9 +10,9 @@ use nenjo_sessions::{
     CheckpointQuery, CheckpointStore, DomainSessionUpsert, SessionCheckpoint,
     SessionCheckpointUpdate, SessionKind, SessionLease, SessionLeaseGrant, SessionLeaseRequest,
     SessionRecord, SessionRefs, SessionRuntime, SessionRuntimeEvent, SessionStatus, SessionStore,
-    SessionSummary, SessionTranscriptAppend, SessionTranscriptEvent, SessionTranscriptEventPayload,
-    SessionTransition, SessionUpsert, SessionWriteOutcome, TraceEvent, TraceStore, TranscriptQuery,
-    TranscriptStore,
+    SessionSummary, SessionTerminal, SessionTranscriptAppend, SessionTranscriptEvent,
+    SessionTranscriptEventPayload, SessionTransition, SessionUpsert, SessionWriteOutcome,
+    TraceEvent, TraceStore, TranscriptQuery, TranscriptState, TranscriptStore,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::warn;
@@ -105,12 +105,13 @@ impl FileSessionRuntime {
             .ok()
     }
 
-    fn handle_session_upsert(
+    async fn handle_session_upsert(
         &self,
         grant: &SessionLeaseGrant,
         upsert: SessionUpsert,
     ) -> Result<()> {
         let now = Utc::now();
+        let existed = self.records.get(upsert.session_id)?.is_some();
         let mut record = self
             .records
             .get(upsert.session_id)?
@@ -175,8 +176,50 @@ impl FileSessionRuntime {
         {
             record.summary.last_progress_message = Some(progress.to_string());
         }
+        if let Some(title) = upsert
+            .metadata
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+        {
+            record.summary.title = Some(SessionSummary::bounded(
+                title,
+                SessionSummary::TITLE_MAX_CHARS,
+            ));
+        }
+        if let Some(code) = upsert
+            .metadata
+            .get("error_code")
+            .and_then(serde_json::Value::as_str)
+        {
+            record.summary.last_error_code = Some(SessionSummary::bounded(
+                code,
+                SessionSummary::ERROR_SUMMARY_MAX_CHARS,
+            ));
+        }
+        if let Some(summary) = upsert
+            .metadata
+            .get("error_summary")
+            .and_then(serde_json::Value::as_str)
+        {
+            record.summary.last_error_summary = Some(SessionSummary::bounded(
+                summary,
+                SessionSummary::ERROR_SUMMARY_MAX_CHARS,
+            ));
+        }
 
-        self.records.put(&record)
+        self.records.put(&record)?;
+        if !existed {
+            self.append_transcript_record(SessionTranscriptAppend {
+                session_id: record.session_id,
+                turn_id: None,
+                payload: SessionTranscriptEventPayload::SessionStarted {
+                    title: record.summary.title.clone(),
+                },
+                transcript_state: TranscriptState::Clean,
+            })
+            .await?;
+        }
+        Ok(())
     }
 
     fn is_terminal_status(status: SessionStatus) -> bool {
@@ -486,6 +529,7 @@ impl FileSessionRuntime {
         upsert: DomainSessionUpsert,
     ) -> Result<bool> {
         let now = Utc::now();
+        let existed = self.records.get(upsert.session_id)?.is_some();
         let mut record = self
             .records
             .get(upsert.session_id)?
@@ -526,6 +570,17 @@ impl FileSessionRuntime {
         };
         record.lease = self.lease_from_grant_for_status(grant, upsert.status, &record.lease);
         self.records.put(&record)?;
+        if !existed {
+            self.append_transcript_record(SessionTranscriptAppend {
+                session_id: record.session_id,
+                turn_id: None,
+                payload: SessionTranscriptEventPayload::SessionStarted {
+                    title: record.summary.title.clone(),
+                },
+                transcript_state: TranscriptState::Clean,
+            })
+            .await?;
+        }
         Ok(true)
     }
 
@@ -535,7 +590,9 @@ impl FileSessionRuntime {
         event: SessionRuntimeEvent,
     ) -> Result<()> {
         match event {
-            SessionRuntimeEvent::SessionUpsert(upsert) => self.handle_session_upsert(grant, upsert),
+            SessionRuntimeEvent::SessionUpsert(upsert) => {
+                self.handle_session_upsert(grant, upsert).await
+            }
             SessionRuntimeEvent::DomainUpsert(upsert) => {
                 self.upsert_domain_session_record(grant, upsert).await?;
                 Ok(())
@@ -555,7 +612,38 @@ impl FileSessionRuntime {
                 self.transition_session_record(grant, transition).await?;
                 Ok(())
             }
+            SessionRuntimeEvent::Terminal(terminal) => self.handle_terminal(grant, terminal).await,
         }
+    }
+
+    async fn handle_terminal(
+        &self,
+        grant: &SessionLeaseGrant,
+        terminal: SessionTerminal,
+    ) -> Result<()> {
+        let Some(mut record) = self.records.get(terminal.session_id)? else {
+            return Ok(());
+        };
+        let now = Utc::now();
+        record.status = terminal.status;
+        record.summary.last_error_code = Some(SessionSummary::bounded(
+            &terminal.reason_code,
+            SessionSummary::ERROR_SUMMARY_MAX_CHARS,
+        ));
+        record.summary.last_error_summary = Some(SessionSummary::bounded(
+            &terminal.reason_summary,
+            SessionSummary::ERROR_SUMMARY_MAX_CHARS,
+        ));
+        record.version += 1;
+        record.updated_at = now;
+        record.completed_at = if Self::is_terminal_status(terminal.status) {
+            Some(now)
+        } else {
+            None
+        };
+        record.lease = self.lease_from_grant_for_status(grant, terminal.status, &record.lease);
+        self.records.put(&record)?;
+        Ok(())
     }
 
     pub async fn recover_reconcilable_sessions(
@@ -787,6 +875,9 @@ fn session_search_event_text(
 ) -> Option<(String, String, String)> {
     use SessionTranscriptEventPayload as Payload;
     match payload {
+        Payload::SessionStarted { title } => title
+            .as_ref()
+            .map(|title| ("system".to_string(), "started".to_string(), title.clone())),
         Payload::ConversationMessage { message } => match message {
             nenjo_models::ConversationMessage::Chat(chat) => Some((
                 match chat.role {
@@ -864,6 +955,11 @@ fn session_search_event_text(
             "system".to_string(),
             "interrupted".to_string(),
             reason.clone(),
+        )),
+        Payload::SessionFailed { code, summary } => Some((
+            "system".to_string(),
+            "error".to_string(),
+            format!("{code}: {summary}"),
         )),
         _ => None,
     }
@@ -991,6 +1087,252 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("different session"));
+    }
+
+    #[tokio::test]
+    async fn best_effort_events_preserve_enqueue_order() {
+        use crate::session::{HarnessSessions, SessionEventWriter};
+
+        let dir = tempdir().unwrap();
+        let stores = FileSessionStores::new(dir.path());
+        let runtime = std::sync::Arc::new(FileSessionRuntime::with_host(stores, "test"));
+        let writer = SessionEventWriter::spawn(runtime.clone());
+        let sessions = HarnessSessions::new(runtime.clone(), writer);
+        let session_id = Uuid::new_v4();
+
+        let grant = sessions
+            .acquire_lease(session_id, "harness", SessionOwnerKind::Task)
+            .await
+            .unwrap();
+        sessions
+            .record_events_and_wait(
+                grant.clone(),
+                vec![SessionRuntimeEvent::SessionUpsert(SessionUpsert {
+                    session_id,
+                    kind: SessionKind::Task,
+                    status: SessionStatus::Active,
+                    agent: Some("tester".to_string()),
+                    project: Some("core".to_string()),
+                    task_id: Some(session_id),
+                    routine: None,
+                    execution_run_id: Some(Uuid::new_v4()),
+                    parent_session_id: None,
+                    lease: None,
+                    memory_namespace: None,
+                    refs: SessionRefs::default(),
+                    metadata: serde_json::Value::Null,
+                })],
+            )
+            .await
+            .unwrap();
+
+        for index in 0..20 {
+            sessions.record_events_best_effort(
+                session_id,
+                SessionOwnerKind::Task,
+                vec![SessionRuntimeEvent::TranscriptAppend(
+                    SessionTranscriptAppend {
+                        session_id,
+                        turn_id: None,
+                        payload: SessionTranscriptEventPayload::TurnCompleted {
+                            final_output: index.to_string(),
+                        },
+                        transcript_state: TranscriptState::Clean,
+                    },
+                )],
+            );
+        }
+
+        // A granted empty batch is queued behind every best-effort batch, so
+        // awaiting it drains the ordered writer.
+        sessions
+            .record_events_and_wait(grant.clone(), Vec::new())
+            .await
+            .unwrap();
+        sessions.release_lease(grant).await.unwrap();
+
+        let events = runtime
+            .read_transcript(
+                session_id,
+                TranscriptQuery {
+                    after_seq: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        let outputs: Vec<String> = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                SessionTranscriptEventPayload::TurnCompleted { final_output } => {
+                    Some(final_output.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outputs,
+            (0..20).map(|index| index.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_failure_records_reason_and_transcript_event() {
+        let dir = tempdir().unwrap();
+        let stores = FileSessionStores::new(dir.path());
+        let runtime = FileSessionRuntime::with_host(stores, "test");
+        let session_id = Uuid::new_v4();
+        let grant = runtime
+            .acquire_session_lease(lease_request(session_id, "test"))
+            .await
+            .unwrap();
+        runtime
+            .record_batch(
+                &grant,
+                vec![SessionRuntimeEvent::SessionUpsert(SessionUpsert {
+                    session_id,
+                    kind: SessionKind::Task,
+                    status: SessionStatus::Active,
+                    agent: Some("tester".to_string()),
+                    project: Some("core".to_string()),
+                    task_id: Some(session_id),
+                    routine: None,
+                    execution_run_id: Some(Uuid::new_v4()),
+                    parent_session_id: None,
+                    lease: None,
+                    memory_namespace: None,
+                    refs: SessionRefs::default(),
+                    metadata: serde_json::Value::Null,
+                })],
+            )
+            .await
+            .unwrap();
+        runtime
+            .record_batch(
+                &grant,
+                crate::task_session::session_failed_events(
+                    session_id,
+                    "model_provider_error",
+                    "provider returned 500",
+                ),
+            )
+            .await
+            .unwrap();
+
+        let record = runtime.get_session(session_id).await.unwrap().unwrap();
+        assert_eq!(record.status, SessionStatus::Failed);
+        assert_eq!(
+            record.summary.last_error_code.as_deref(),
+            Some("model_provider_error")
+        );
+        assert_eq!(
+            record.summary.last_error_summary.as_deref(),
+            Some("provider returned 500")
+        );
+        assert!(record.completed_at.is_some());
+
+        let events = runtime
+            .read_transcript(
+                session_id,
+                TranscriptQuery {
+                    after_seq: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(events.iter().any(|event| matches!(
+            &event.payload,
+            SessionTranscriptEventPayload::SessionFailed { code, .. }
+                if code == "model_provider_error"
+        )));
+        runtime.release_session_lease(grant).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_upsert_emits_started_and_duplicate_upsert_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let stores = FileSessionStores::new(dir.path());
+        let runtime = FileSessionRuntime::with_host(stores, "test");
+        let session_id = Uuid::new_v4();
+        let grant = runtime
+            .acquire_session_lease(lease_request(session_id, "test"))
+            .await
+            .unwrap();
+        let upsert = SessionUpsert {
+            session_id,
+            kind: SessionKind::Task,
+            status: SessionStatus::Active,
+            agent: Some("tester".to_string()),
+            project: Some("core".to_string()),
+            task_id: Some(session_id),
+            routine: None,
+            execution_run_id: None,
+            parent_session_id: None,
+            lease: None,
+            memory_namespace: None,
+            refs: SessionRefs::default(),
+            metadata: serde_json::json!({ "title": "Investigate checkout failures" }),
+        };
+        runtime
+            .record_batch(
+                &grant,
+                vec![SessionRuntimeEvent::SessionUpsert(upsert.clone())],
+            )
+            .await
+            .unwrap();
+        let events = runtime
+            .read_transcript(
+                session_id,
+                TranscriptQuery {
+                    after_seq: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            events.first().map(|event| &event.payload),
+            Some(SessionTranscriptEventPayload::SessionStarted { .. })
+        ));
+        assert_eq!(
+            runtime
+                .get_session(session_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .summary
+                .title
+                .as_deref(),
+            Some("Investigate checkout failures")
+        );
+
+        runtime
+            .record_batch(&grant, vec![SessionRuntimeEvent::SessionUpsert(upsert)])
+            .await
+            .unwrap();
+        let events = runtime
+            .read_transcript(
+                session_id,
+                TranscriptQuery {
+                    after_seq: None,
+                    limit: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(
+                    &event.payload,
+                    SessionTranscriptEventPayload::SessionStarted { .. }
+                ))
+                .count(),
+            1
+        );
+        assert_eq!(runtime.list_sessions().await.unwrap().len(), 1);
+        runtime.release_session_lease(grant).await.unwrap();
     }
 
     #[tokio::test]

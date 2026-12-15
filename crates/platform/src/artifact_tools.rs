@@ -386,7 +386,7 @@ where
     }
 
     fn description(&self) -> &str {
-        "Read an organization artifact. Automatic view returns bounded lines for text and a typed immutable artifact input for model inspection of images, documents, audio, or video. Text view requires UTF-8 textual media. A catalog path resolves the current revision; an artifact ID selects one immutable revision."
+        "Read an organization artifact. Automatic view returns bounded lines for text (default 500, maximum 2000 lines per call; use start_line to continue) and a typed immutable artifact input for model inspection of images, documents, audio, or video. Text view requires UTF-8 textual media. A catalog path resolves the current revision; an artifact ID selects one immutable revision."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -451,11 +451,24 @@ where
         if plan == ArtifactReadPlan::ModelInput {
             // Verify/decrypt now so the tool reports authorization or content
             // failures directly. Request preparation reuses the shared cache.
-            self.backend
+            let materialized = self
+                .backend
                 .materializer
                 .materialize_metadata(org_id, metadata.clone())
                 .await?;
-            return Ok(model_input_result(&metadata, catalog_path.as_deref()));
+            let page_count = if metadata.reference().media_type().essence_str() == "application/pdf"
+            {
+                lopdf::Document::load_mem(materialized.bytes())
+                    .ok()
+                    .map(|document| document.get_pages().len())
+            } else {
+                None
+            };
+            return Ok(model_input_result(
+                &metadata,
+                catalog_path.as_deref(),
+                page_count,
+            ));
         }
         if args.start_line == 0 || args.line_count == 0 || args.line_count > MAX_LINE_COUNT {
             bail!(
@@ -486,12 +499,20 @@ where
     }
 }
 
-fn model_input_result(metadata: &ArtifactMetadata, catalog_path: Option<&str>) -> ToolResult {
+fn model_input_result(
+    metadata: &ArtifactMetadata,
+    catalog_path: Option<&str>,
+    page_count: Option<usize>,
+) -> ToolResult {
     let header = render_artifact_header(metadata, catalog_path);
     let mut output = format!(
         "{header}inspection: automatic model input\n---\nThe immutable artifact is attached as a typed input for inspection."
     );
     if metadata.reference().media_type().essence_str() == "application/pdf" {
+        output.push_str("\nnext_tool: read_pdf_pages");
+        if let Some(page_count) = page_count {
+            output.push_str(&format!("\npage_count: {page_count}"));
+        }
         output.push_str(
             "\nPDFs are paginated inputs; for large or page-cited inspection use read_pdf_pages (selector path/artifact_id, pages.start/end, view='text' or 'image'; at most 8 pages per call).",
         );
@@ -1108,7 +1129,7 @@ mod tests {
         };
         let metadata = ArtifactMetadata::parse(&record).unwrap();
 
-        let result = model_input_result(&metadata, Some("Design/diagram.png"));
+        let result = model_input_result(&metadata, Some("Design/diagram.png"), None);
 
         assert!(result.success);
         assert!(result.output.has_artifacts());
@@ -1122,5 +1143,32 @@ mod tests {
         assert!(text.contains("media_type: image/png"));
         assert!(!text.contains("base64"));
         assert!(!text.contains("artifact-cache"));
+    }
+
+    #[test]
+    fn model_input_pdf_includes_page_count_and_next_tool() {
+        let record = ArtifactRecord {
+            id: Uuid::new_v4(),
+            org_id: Uuid::new_v4(),
+            state: "ready".to_string(),
+            lineage_id: Uuid::new_v4(),
+            revision_number: 1,
+            previous_artifact_id: None,
+            name: "report.pdf".to_string(),
+            media_type: "application/pdf".to_string(),
+            plaintext_size_bytes: 1_024,
+            ciphertext_size_bytes: 2_048,
+            plaintext_digest: digest(b"pdf"),
+            ciphertext_digest: digest(b"envelope"),
+            created_at: "2026-08-13T00:00:00Z".to_string(),
+            ready_at: Some("2026-08-13T00:00:01Z".to_string()),
+        };
+        let metadata = ArtifactMetadata::parse(&record).unwrap();
+
+        let result = model_input_result(&metadata, None, Some(12));
+
+        let text = result.output.text_content();
+        assert!(text.contains("next_tool: read_pdf_pages"));
+        assert!(text.contains("page_count: 12"));
     }
 }

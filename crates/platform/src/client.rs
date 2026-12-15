@@ -445,6 +445,13 @@ pub struct NotificationListQuery {
     /// Optional notification session id filter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<Uuid>,
+    /// Optional agent slug filter. Lists updates authored by the agent across
+    /// chat, task, and notification sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Optional source session filter for agent-authored updates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<Uuid>,
     /// Optional maximum number of messages to return.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<i64>,
@@ -1213,6 +1220,12 @@ impl PlatformManifestClient {
             if let Some(session_id) = query.session_id {
                 pairs.append_pair("session_id", &session_id.to_string());
             }
+            if let Some(agent) = query.agent.as_ref() {
+                pairs.append_pair("agent", agent);
+            }
+            if let Some(source_session_id) = query.source_session_id {
+                pairs.append_pair("source_session_id", &source_session_id.to_string());
+            }
             if let Some(limit) = query.limit {
                 pairs.append_pair("limit", &limit.to_string());
             }
@@ -1223,6 +1236,7 @@ impl PlatformManifestClient {
         let response = self
             .http
             .get(url)
+            .timeout(Duration::from_secs(10))
             .header("X-API-Key", &self.api_key)
             .send_with_platform_retry()
             .await
@@ -1259,6 +1273,7 @@ impl PlatformManifestClient {
         let response = self
             .http
             .get(url)
+            .timeout(Duration::from_secs(10))
             .header("X-API-Key", &self.api_key)
             .send_with_platform_retry()
             .await

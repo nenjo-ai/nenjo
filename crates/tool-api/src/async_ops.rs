@@ -43,6 +43,15 @@ pub struct AsyncControlResult<T> {
     pub status: AsyncControlResultStatus,
     pub results: Vec<T>,
     pub rejected: Vec<AsyncControlRejection>,
+    /// Open model-visible operations at the time a wait returned without updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_operations: Option<usize>,
+    /// Operations matching the requested kind/control at wait time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_operations: Option<usize>,
+    /// Actual elapsed seconds for a wait that returned without updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_seconds: Option<u64>,
 }
 
 impl<T> AsyncControlResult<T> {
@@ -56,6 +65,9 @@ impl<T> AsyncControlResult<T> {
             status,
             results,
             rejected,
+            open_operations: None,
+            matched_operations: None,
+            elapsed_seconds: None,
         }
     }
 
@@ -64,6 +76,26 @@ impl<T> AsyncControlResult<T> {
             status: AsyncControlResultStatus::NoMatchingOperations,
             results: Vec::new(),
             rejected: Vec::new(),
+            open_operations: None,
+            matched_operations: None,
+            elapsed_seconds: None,
+        }
+    }
+
+    /// Report an empty wait with enough context for the model to distinguish
+    /// "no operations" from "matching operations still running".
+    pub fn no_matching_operations_with_counts(
+        open_operations: usize,
+        matched_operations: usize,
+        elapsed_seconds: u64,
+    ) -> Self {
+        Self {
+            status: AsyncControlResultStatus::NoMatchingOperations,
+            results: Vec::new(),
+            rejected: Vec::new(),
+            open_operations: Some(open_operations),
+            matched_operations: Some(matched_operations),
+            elapsed_seconds: Some(elapsed_seconds),
         }
     }
 }

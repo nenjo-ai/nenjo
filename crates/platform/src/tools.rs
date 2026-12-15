@@ -253,7 +253,11 @@ struct NotificationListSummary {
 
 #[derive(Debug, Serialize)]
 struct NotificationSummary {
+    notification_id: Option<String>,
+    agent_id: Option<Uuid>,
+    session_id: Uuid,
     username: String,
+    delivery: String,
     created_at: String,
     updated_at: String,
     payload: serde_json::Value,
@@ -317,7 +321,8 @@ where
                 query: Some(handle.clone()),
                 limit: Some(10),
             })
-            .await?;
+            .await
+            .map_err(notification_error)?;
         let recipients = response
             .as_array()
             .context("notification recipient search response was not an array")?;
@@ -369,6 +374,19 @@ async fn notification_summary_from_record<E>(
 where
     E: SensitivePayloadEncoder + Send + Sync,
 {
+    let notification_id = message
+        .encrypted_payload
+        .as_ref()
+        .and_then(|payload| payload.get("object_id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let delivery = message
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("delivery"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("queued")
+        .to_string();
     let payload = match message.encrypted_payload.as_ref() {
         Some(encrypted_payload) => payload_encoder
             .decode_payload(encrypted_payload)
@@ -378,11 +396,54 @@ where
     };
 
     Ok(NotificationSummary {
+        notification_id,
+        agent_id: message.agent_id,
+        session_id: message.session_id,
         username: message.username,
+        delivery,
         created_at: message.created_at,
         updated_at: message.updated_at,
         payload,
     })
+}
+
+fn notification_error_json(code: &str, retryable: bool, hint: &str) -> String {
+    json!({
+        "code": code,
+        "retryable": retryable,
+        "hint": hint,
+    })
+    .to_string()
+}
+
+fn notification_error(error: anyhow::Error) -> anyhow::Error {
+    let text = format!("{error:#}").to_ascii_lowercase();
+    let (code, retryable, hint) = if text.contains("timed out") || text.contains("timeout") {
+        (
+            "recipient_lookup_timeout",
+            true,
+            "Retry the lookup; the platform did not respond within 10s.",
+        )
+    } else if text.contains("was not found") || text.contains("not found") {
+        (
+            "recipient_lookup_failed",
+            false,
+            "Call search_notification_recipients to list valid handles, then retry with an exact handle.",
+        )
+    } else if text.contains("sink is not available") {
+        (
+            "sink_unavailable",
+            true,
+            "The local worker response sink is unavailable; retry after the worker reconnects.",
+        )
+    } else {
+        (
+            "delivery_unknown",
+            true,
+            "The platform did not confirm delivery; retry and check list_notifications for the notification id.",
+        )
+    };
+    anyhow::anyhow!(notification_error_json(code, retryable, hint))
 }
 
 fn normalize_recipient_handle(value: &str) -> Option<String> {
@@ -486,24 +547,28 @@ where
                             limit: args.limit,
                         },
                     )
-                    .await?;
+                    .await
+                    .map_err(notification_error)?;
                 notification_recipient_summaries(recipients)?
             }
             NotificationToolKind::ListNotifications => {
                 let args: ListNotificationsArgs = parse_notification_tool_args(
                     args,
                     "list_notifications",
-                    "Expected optional {\"limit\": 50, \"before\": \"<RFC3339 timestamp>\"}.",
+                    "Expected optional {\"limit\": 50, \"before\": \"<RFC3339 timestamp>\", \"agent\": \"<slug>\", \"source_session_id\": \"<uuid>\"}.",
                 )?;
                 let page = self
                     .backend
                     .client
                     .list_notifications(&crate::client::NotificationListQuery {
                         session_id: None,
+                        agent: args.agent,
+                        source_session_id: args.source_session_id,
                         limit: args.limit,
                         before: args.before,
                     })
-                    .await?;
+                    .await
+                    .map_err(notification_error)?;
                 serde_json::to_value(self.backend.notification_list_summary(page).await?)?
             }
             NotificationToolKind::SendNotification => {
@@ -539,15 +604,20 @@ where
                         },
                     )
                     .await?;
-                let sink = self
-                    .backend
-                    .notification_sink
-                    .as_ref()
-                    .context("notification sink is not available")?;
+                let sink = self.backend.notification_sink.as_ref().ok_or_else(|| {
+                    notification_error(anyhow::anyhow!("notification sink is not available"))
+                })?;
                 let recipient_handle = args
                     .recipient_handle
                     .as_deref()
                     .and_then(normalize_recipient_handle);
+                let notification_id = encrypted_payload.object_id;
+                let delivery_scope = if recipient_user_id.is_some() {
+                    "user"
+                } else {
+                    "org"
+                };
+                let recipient_handle_for_output = recipient_handle.clone();
                 let recipient = if recipient_user_id.is_some() || recipient_handle.is_some() {
                     Some(PlatformNotificationRecipient {
                         user_id: recipient_user_id,
@@ -568,7 +638,14 @@ where
                 )?;
                 json!({
                     "sent": true,
+                    "delivery": "queued",
+                    "notification_id": notification_id,
                     "agent": self.backend.agent.as_str(),
+                    "scope": delivery_scope,
+                    "recipient": {
+                        "user_id": recipient_user_id,
+                        "handle": recipient_handle_for_output,
+                    },
                 })
             }
         };
@@ -601,6 +678,8 @@ struct SearchNotificationRecipientsArgs {
 struct ListNotificationsArgs {
     limit: Option<i64>,
     before: Option<String>,
+    agent: Option<String>,
+    source_session_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -832,6 +911,12 @@ mod tests {
 
         assert!(result.success);
         assert!(!result.output.contains("Private notification body"));
+        let output: serde_json::Value =
+            serde_json::from_str(&result.output.text_content()).expect("notification output JSON");
+        assert_eq!(output["sent"], true);
+        assert_eq!(output["delivery"], "queued");
+        assert_eq!(output["scope"], "org");
+        assert!(output["notification_id"].is_string());
         let payload = encoder.last_payload.lock().unwrap();
         let payload = payload.as_ref().expect("plaintext passed to encoder");
         assert_eq!(payload["body"], "Private notification body");
@@ -855,6 +940,21 @@ mod tests {
             notification.encrypted_payload.ciphertext,
             "encrypted-test-payload"
         );
+    }
+
+    #[test]
+    fn notification_errors_are_structured() {
+        let timeout = notification_error(anyhow::anyhow!("request timed out"));
+        let value: serde_json::Value = serde_json::from_str(&timeout.to_string()).unwrap();
+        assert_eq!(value["code"], "recipient_lookup_timeout");
+        assert_eq!(value["retryable"], true);
+
+        let missing = notification_error(anyhow::anyhow!(
+            "notification recipient @casey was not found"
+        ));
+        let value: serde_json::Value = serde_json::from_str(&missing.to_string()).unwrap();
+        assert_eq!(value["code"], "recipient_lookup_failed");
+        assert_eq!(value["retryable"], false);
     }
 
     #[tokio::test]

@@ -966,17 +966,32 @@ impl AsyncOpManager {
         false
     }
 
-    pub(crate) async fn has_open_model_visible_matching(
+    pub(crate) async fn open_model_visible_count(&self) -> usize {
+        let operations = self.inner.operations.lock().await;
+        let mut count = 0;
+        for operation in operations.values() {
+            if !operation.model_visible {
+                continue;
+            }
+            let status = operation.lifecycle.lock().await.status();
+            if !matches!(
+                status,
+                AsyncOpStatus::Completed | AsyncOpStatus::Failed | AsyncOpStatus::Stopped
+            ) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub(crate) async fn matching_count(
         &self,
         kind: Option<AsyncOpKind>,
         control: AsyncControl,
-    ) -> bool {
-        self.has_open_matching(&AsyncOpWaitFilter {
-            kind,
-            control: Some(control),
-            model_visible_only: true,
-        })
-        .await
+    ) -> usize {
+        self.select_operations_internal(Vec::new(), kind, Some(control))
+            .await
+            .len()
     }
 
     async fn has_open_matching(&self, filter: &AsyncOpWaitFilter) -> bool {
@@ -2187,6 +2202,32 @@ mod tests {
         })
         .await
         .expect("late-attached task should be aborted");
+    }
+
+    #[tokio::test]
+    async fn wait_drains_completed_signal_before_checking_open_matching() {
+        let manager = AsyncOpManager::new();
+        let started = manager.start(shell_request("shell-1"), None).await;
+        started
+            .handle
+            .complete(
+                AsyncOpSignal::Completed {
+                    summary: "done".into(),
+                    output: None,
+                },
+                None,
+            )
+            .await;
+
+        let result = manager.wait(1, AsyncOpWaitFilter::all()).await;
+
+        assert_eq!(result.woken_by, "operation_result");
+        assert_eq!(result.updates.len(), 1);
+        assert_eq!(result.updates[0].status, "completed");
+        assert!(result.updates[0].events.iter().any(|event| matches!(
+            event,
+            AsyncOpSignal::Completed { summary, .. } if summary == "done"
+        )));
     }
 
     #[tokio::test]

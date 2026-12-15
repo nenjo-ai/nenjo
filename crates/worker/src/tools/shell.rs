@@ -544,8 +544,8 @@ where
             }
             Ok(ShellWait::DeadlineReached) => {
                 let Some(async_runtime) = async_runtime else {
-                    let _ = process.terminate().await;
-                    return Ok(shell_timeout_result());
+                    let output = process.terminate().await.ok();
+                    return Ok(shell_timeout_result(output.as_ref()));
                 };
                 let operation_id = format!(
                     "shell_{}",
@@ -695,12 +695,22 @@ fn shell_execution_error(error: impl std::fmt::Display) -> ToolResult {
     }
 }
 
-fn shell_timeout_result() -> ToolResult {
+fn shell_timeout_result(output: Option<&RenderedShellOutput>) -> ToolResult {
+    let output = output.map_or_else(
+        || json!({ "stdout": "", "stderr": "", "partial": true }),
+        |output| {
+            json!({
+                "stdout": output.stdout,
+                "stderr": output.stderr,
+                "partial": true,
+            })
+        },
+    );
     ToolResult {
         success: false,
-        output: String::new().into(),
+        output: output.to_string().into(),
         error: Some(format!(
-            "Command timed out after {SHELL_TIMEOUT_SECS}s and was killed"
+            "Command timed out after {SHELL_TIMEOUT_SECS}s and was killed; partial output is retained"
         )),
     }
 }

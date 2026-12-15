@@ -17,8 +17,9 @@ pub use lease::SessionLeaseGrant;
 pub use runtime::{
     ChatSessionUpsert, CheckpointPatch, CheckpointRecord, DomainSessionUpsert, NoopSessionRuntime,
     SessionCheckpointUpdate, SessionLeaseRequest, SessionOwnerKind, SessionRuntime,
-    SessionRuntimeEvent, SessionRuntimeEventType, SessionTranscriptAppend, SessionTranscriptRecord,
-    SessionTransition, SessionUpsert, SessionWriteOutcome, TaskSessionUpsert,
+    SessionRuntimeEvent, SessionRuntimeEventType, SessionTerminal, SessionTranscriptAppend,
+    SessionTranscriptRecord, SessionTransition, SessionUpsert, SessionWriteOutcome,
+    TaskSessionUpsert,
 };
 pub use store::SessionStore;
 pub use trace::{TokenUsage, TraceEvent, TracePhase, TraceQuery, TraceStore};

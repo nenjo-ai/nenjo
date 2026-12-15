@@ -71,6 +71,8 @@ impl SessionSummary {
     pub const FIRST_USER_PROMPT_MAX_CHARS: usize = 200;
     /// Maximum stored length for `title`.
     pub const TITLE_MAX_CHARS: usize = 120;
+    /// Maximum stored length for `last_error_summary`.
+    pub const ERROR_SUMMARY_MAX_CHARS: usize = 500;
 
     /// Truncate text to a bounded character count on a char boundary.
     pub fn bounded(text: &str, max_chars: usize) -> String {
@@ -124,6 +126,11 @@ pub enum TranscriptState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionTranscriptEventPayload {
+    /// First durable event for a session. Guarantees a zero-event shell never
+    /// exists and gives the session a title before any model turn runs.
+    SessionStarted {
+        title: Option<String>,
+    },
     ConversationMessage {
         message: nenjo_models::ConversationMessage,
     },
@@ -153,11 +160,17 @@ pub enum SessionTranscriptEventPayload {
         error_preview: Option<String>,
     },
     AbilityStarted {
+        /// Tool call id that identifies this ability operation.
+        operation_id: String,
+        /// Enclosing ability operation for nested abilities.
+        parent_operation_id: Option<String>,
         ability_tool_name: String,
         ability_name: String,
         task_input: String,
     },
     AbilityCompleted {
+        operation_id: String,
+        parent_operation_id: Option<String>,
         ability_tool_name: String,
         ability_name: String,
         success: bool,
@@ -181,6 +194,11 @@ pub enum SessionTranscriptEventPayload {
     },
     TurnInterrupted {
         reason: String,
+    },
+    /// Terminal session failure with a machine-readable reason.
+    SessionFailed {
+        code: String,
+        summary: String,
     },
     /// A compaction level rewrote the conversation. Replay replaces the
     /// accumulated history with `messages`; the event exists so persisted

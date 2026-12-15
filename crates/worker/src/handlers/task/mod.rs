@@ -20,9 +20,9 @@ use nenjo_harness::events::HarnessEvent;
 use nenjo_harness::registry::{ActiveExecution, ExecutionKind, ExecutionRegistry};
 use nenjo_harness::request::TaskRequest;
 use nenjo_harness::task_session::{
-    RoutineStepSessionRecord, SessionUpsertMode, TaskSessionRecord, record_routine_step_turn_event,
-    task_memory_namespace, transition_routine_step_session, transition_task_session,
-    update_task_checkpoint, upsert_task_session,
+    RoutineStepSessionRecord, SessionUpsertMode, TaskSessionRecord, classify_failure,
+    record_routine_step_turn_event, task_memory_namespace, transition_routine_step_session,
+    transition_task_session, update_task_checkpoint, upsert_task_session,
 };
 use nenjo_harness::{Harness, ProviderRuntime, TaskExecutorOutcome};
 
@@ -337,10 +337,14 @@ where
     let aname = assigned_agent_id.map(|id| agent_name(&manifest, id));
     let task_memory_namespace = task_memory_namespace(aname.as_deref(), &pslug);
     let active_session = TaskSessionRecord {
+        session_id: execution_run_id,
         task_id,
         memory_namespace: task_memory_namespace.as_deref(),
         execution_run_id,
         status: SessionStatus::Active,
+        title: Some(title),
+        error_code: None,
+        error_summary: None,
     };
     upsert_task_session(
         harness,
@@ -480,10 +484,14 @@ where
                 )
                 .await;
                 let failed_session = TaskSessionRecord {
+                    session_id: execution_run_id,
                     task_id,
                     memory_namespace: task_memory_namespace.as_deref(),
                     execution_run_id,
                     status: SessionStatus::Failed,
+                    title: Some(title),
+                    error_code: Some("worktree_setup_failed"),
+                    error_summary: Some(&error_msg),
                 };
                 upsert_task_session(
                     harness,
@@ -589,10 +597,14 @@ where
         upsert_task_session(
             harness,
             &TaskSessionRecord {
+                session_id: execution_run_id,
                 task_id,
                 memory_namespace: task_memory_namespace.as_deref(),
                 execution_run_id,
                 status: SessionStatus::Waiting,
+                title: Some(title),
+                error_code: None,
+                error_summary: None,
             },
             routine_slug.as_ref().map(|slug| slug.as_str()),
             &pslug,
@@ -632,10 +644,17 @@ where
             }
         }
         let failed_session = TaskSessionRecord {
+            session_id: execution_run_id,
             task_id,
             memory_namespace: task_memory_namespace.as_deref(),
             execution_run_id,
             status: SessionStatus::Failed,
+            title: Some(title),
+            error_code: Some(classify_failure(
+                outcome.error.as_deref().unwrap_or(""),
+                true,
+            )),
+            error_summary: outcome.error.as_deref(),
         };
         upsert_task_session(
             harness,
@@ -732,10 +751,17 @@ where
     }
 
     let final_session = TaskSessionRecord {
+        session_id: execution_run_id,
         task_id,
         memory_namespace: task_memory_namespace.as_deref(),
         execution_run_id,
         status: final_status,
+        title: Some(title),
+        error_code: (final_status == SessionStatus::Failed)
+            .then(|| classify_failure(outcome.error.as_deref().unwrap_or(""), true)),
+        error_summary: (final_status == SessionStatus::Failed)
+            .then_some(outcome.error.as_deref())
+            .flatten(),
     };
     upsert_task_session(
         harness,
@@ -1014,10 +1040,14 @@ where
         upsert_task_session(
             harness,
             &TaskSessionRecord {
+                session_id: execution_run_id,
                 task_id,
                 memory_namespace: None,
                 execution_run_id,
                 status: SessionStatus::Waiting,
+                title: Some(checkpoint.input.title.as_str()),
+                error_code: None,
+                error_summary: None,
             },
             Some(routine_slug.as_str()),
             &project_slug,

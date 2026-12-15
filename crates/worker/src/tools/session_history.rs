@@ -277,28 +277,51 @@ fn listed_sessions<'a>(
 
 fn transcript_event_row(event: &SessionTranscriptEvent) -> serde_json::Value {
     let payload = match &event.payload {
-        SessionTranscriptEventPayload::ConversationMessage { message } => {
-            let role = match message {
-                nenjo_models::ConversationMessage::Chat(chat) => Some(chat.role),
-                _ => None,
-            };
-            let text = match message {
-                nenjo_models::ConversationMessage::Chat(chat) => Some(chat.content.as_str()),
-                nenjo_models::ConversationMessage::AssistantToolCalls { text, .. } => {
-                    text.as_deref()
+        SessionTranscriptEventPayload::SessionStarted { title } => json!({
+            "type": "session_started",
+            "title": title.as_deref().map(|title| bounded(title, EVENT_PREVIEW_MAX_CHARS)),
+        }),
+        SessionTranscriptEventPayload::ConversationMessage { message } => match message {
+            nenjo_models::ConversationMessage::RuntimeContext(context) => json!({
+                "type": "runtime_context",
+                "scope": context.scope().as_str(),
+                "authority": context.authority().as_str(),
+            }),
+            _ => {
+                let role = match message {
+                    nenjo_models::ConversationMessage::Chat(chat) => Some(chat.role),
+                    _ => None,
+                };
+                let text = match message {
+                    nenjo_models::ConversationMessage::Chat(chat) => Some(chat.content.as_str()),
+                    nenjo_models::ConversationMessage::AssistantToolCalls { text, .. } => {
+                        text.as_deref()
+                    }
+                    nenjo_models::ConversationMessage::ToolResults(_) => None,
+                    nenjo_models::ConversationMessage::ArtifactAnalysis(analysis) => {
+                        Some(analysis.text.as_str())
+                    }
+                    nenjo_models::ConversationMessage::RuntimeContext(_) => None,
+                };
+                let mut row = json!({
+                    "type": "conversation_message",
+                    "role": role,
+                    "text": text.map(|text| bounded(text, EVENT_PREVIEW_MAX_CHARS)),
+                });
+                if let nenjo_models::ConversationMessage::AssistantToolCalls {
+                    tool_calls, ..
+                } = message
+                {
+                    row["tool_names"] = json!(
+                        tool_calls
+                            .iter()
+                            .map(|call| call.name.clone())
+                            .collect::<Vec<_>>()
+                    );
                 }
-                nenjo_models::ConversationMessage::ToolResults(_) => None,
-                nenjo_models::ConversationMessage::ArtifactAnalysis(analysis) => {
-                    Some(analysis.text.as_str())
-                }
-                nenjo_models::ConversationMessage::RuntimeContext(_) => None,
-            };
-            json!({
-                "type": "conversation_message",
-                "role": role,
-                "text": text.map(|text| bounded(text, EVENT_PREVIEW_MAX_CHARS)),
-            })
-        }
+                row
+            }
+        },
         SessionTranscriptEventPayload::DomainActivated {
             domain_name,
             user_message_preview,
@@ -391,6 +414,11 @@ fn transcript_event_row(event: &SessionTranscriptEvent) -> serde_json::Value {
         SessionTranscriptEventPayload::TurnInterrupted { reason } => {
             json!({ "type": "turn_interrupted", "reason": reason })
         }
+        SessionTranscriptEventPayload::SessionFailed { code, summary } => json!({
+            "type": "session_failed",
+            "code": code,
+            "summary": bounded(summary, EVENT_PREVIEW_MAX_CHARS),
+        }),
     };
     json!({
         "seq": event.seq,
@@ -435,7 +463,7 @@ impl Tool for SessionListTool {
     }
 
     fn description(&self) -> &str {
-        "List prior sessions on this worker, newest first, with pagination. Each row includes the session id, kind (chat/task/domain), status, title or first user prompt, agent, project, timestamps, and last error. Use session_read to inspect a session's transcript."
+        "List prior sessions on this worker, newest first, with pagination. Returns truncated=true when more sessions match than the page limit. Each row includes the session id, kind (chat/task/domain), status, title or first user prompt, agent, project, timestamps, and last error. Use session_read to inspect a session's transcript."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -509,9 +537,12 @@ impl Tool for SessionListTool {
             .iter()
             .map(|record| session_summary_row(record))
             .collect();
+        let truncated = next_cursor.is_some();
         let output = json!({
             "sessions": rows,
             "next_cursor": next_cursor,
+            "truncated": truncated,
+            "limit": filters.limit,
         });
         Ok(ToolResult::success(output.to_string()))
     }
@@ -678,42 +709,66 @@ impl Tool for SessionSearchTool {
         // Index-backed path when a search service is wired and transcripts are
         // in scope; otherwise (or on index failure) fall back to the summary
         // substring scan over session records.
-        if let Some(service) = self.search_service.as_ref()
-            && let Some(hits) = service
-                .search(query, &filter, limit, include_transcripts)
+        let mut index_error: Option<String> = None;
+        if let Some(service) = self.search_service.as_ref() {
+            match service
+                .search_report(query, &filter, limit, include_transcripts)
                 .await
-                .ok()
-                .flatten()
-        {
-            let session_ids: std::collections::HashSet<uuid::Uuid> =
-                hits.iter().map(|hit| hit.session_id).collect();
-            let records = self.backend.list_sessions().await?;
-            let rows: Vec<serde_json::Value> = hits
-                .iter()
-                .map(|hit| {
-                    let record = records
+            {
+                Ok(report) => {
+                    let session_ids: std::collections::HashSet<uuid::Uuid> =
+                        report.hits.iter().map(|hit| hit.session_id).collect();
+                    let records = self.backend.list_sessions().await?;
+                    let rows: Vec<serde_json::Value> = report
+                        .hits
                         .iter()
-                        .find(|record| record.session_id == hit.session_id);
-                    let mut row = match record {
-                        Some(record) => session_summary_row(record),
-                        None => json!({ "session_id": hit.session_id }),
+                        .map(|hit| {
+                            let record = records
+                                .iter()
+                                .find(|record| record.session_id == hit.session_id);
+                            let mut row = match record {
+                                Some(record) => session_summary_row(record),
+                                None => json!({ "session_id": hit.session_id }),
+                            };
+                            row["hit_seq"] = json!(hit.seq);
+                            row["hit_role"] = json!(hit.role);
+                            row["hit_status"] = json!(hit.status);
+                            row["score"] = json!(hit.score);
+                            row["matched_fields"] = json!(hit.matched_fields);
+                            row["excerpt"] = json!(hit.excerpt);
+                            row
+                        })
+                        .collect();
+                    let hint = if report.hits.is_empty() {
+                        Some(if report.documents_scanned == 0 {
+                            "No sessions are indexed yet; run a turn or verify the transcript store."
+                        } else if report.retried_any {
+                            "No conjunction hits; retried with OR ranking. Check query_terms and matched_terms."
+                        } else {
+                            "No hits; narrow or broaden the query terms."
+                        })
+                    } else {
+                        None
                     };
-                    row["hit_seq"] = json!(hit.seq);
-                    row["hit_role"] = json!(hit.role);
-                    row["hit_status"] = json!(hit.status);
-                    row["score"] = json!(hit.score);
-                    row["matched_fields"] = json!(hit.matched_fields);
-                    row["excerpt"] = json!(hit.excerpt);
-                    row
-                })
-                .collect();
-            let output = json!({
-                "query": query,
-                "engine": "index",
-                "sessions_scanned": session_ids.len(),
-                "matches": rows,
-            });
-            return Ok(ToolResult::success(output.to_string()));
+                    let output = json!({
+                        "query": query,
+                        "engine": report.engine,
+                        "documents_scanned": report.documents_scanned,
+                        "sessions_scanned": report.sessions_scanned,
+                        "matched_sessions": session_ids.len(),
+                        "query_terms": report.query_terms,
+                        "matched_terms": report.matched_terms,
+                        "retried_any": report.retried_any,
+                        "index_error": report.index_error,
+                        "hint": hint,
+                        "matches": rows,
+                    });
+                    return Ok(ToolResult::success(output.to_string()));
+                }
+                Err(error) => {
+                    index_error = Some(error.to_string());
+                }
+            }
         }
 
         // Lexical fallback: summary fields only.
@@ -736,9 +791,23 @@ impl Tool for SessionSearchTool {
             .iter()
             .map(|record| session_summary_row(record))
             .collect();
+        let hint = if rows.is_empty() {
+            Some(
+                "No summary-field matches; the index may be unavailable or transcripts are not in scope.",
+            )
+        } else {
+            None
+        };
         let output = json!({
             "query": query,
             "engine": "lexical",
+            "documents_scanned": records.len(),
+            "sessions_scanned": records.len(),
+            "matched_sessions": rows.len(),
+            "matched_terms": [],
+            "retried_any": false,
+            "index_error": index_error,
+            "hint": hint,
             "matches": rows,
         });
         Ok(ToolResult::success(output.to_string()))

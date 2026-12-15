@@ -264,10 +264,10 @@ pub async fn run_with_input(
             let serialized = serde_json::to_string(&value)
                 .unwrap_or_else(|_| "\"<unserializable return value>\"".to_string());
             if serialized.len() > limits.max_output_bytes {
-                outcome.error = Some(format!(
-                    "script return value exceeds output cap ({} > {} bytes)",
+                outcome.value = Some(truncation_envelope(
+                    &value,
                     serialized.len(),
-                    limits.max_output_bytes
+                    limits.max_output_bytes,
                 ));
             } else {
                 outcome.value = Some(value);
@@ -283,6 +283,52 @@ pub async fn run_with_input(
     }
 
     Ok(outcome)
+}
+
+/// Build a bounded summary when a script's return value exceeds the output cap.
+///
+/// The full value is discarded, but per-key serialized sizes let the model
+/// decide which part to re-run or summarize in a follow-up script.
+fn truncation_envelope(
+    value: &serde_json::Value,
+    original_bytes: usize,
+    cap_bytes: usize,
+) -> serde_json::Value {
+    let mut keys: Vec<(String, usize)> = Vec::new();
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, value) in map {
+                keys.push((
+                    key.clone(),
+                    serde_json::to_string(value).map_or(0, |text| text.len()),
+                ));
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (index, value) in items.iter().enumerate() {
+                keys.push((
+                    index.to_string(),
+                    serde_json::to_string(value).map_or(0, |text| text.len()),
+                ));
+            }
+        }
+        _ => {}
+    }
+    keys.sort_by(|left, right| right.1.cmp(&left.1));
+    let top_level_key_count = keys.len();
+    keys.truncate(64);
+    json!({
+        "truncated": true,
+        "reason": "script return value exceeds output cap",
+        "original_bytes": original_bytes,
+        "cap_bytes": cap_bytes,
+        "top_level_key_count": top_level_key_count,
+        "top_level_keys": keys
+            .into_iter()
+            .map(|(key, bytes)| json!({ "key": key, "bytes": bytes }))
+            .collect::<Vec<_>>(),
+        "hint": "Return a smaller summary or split the work across multiple script calls; each key above shows the serialized size of that top-level value.",
+    })
 }
 
 fn tool_catalog_entry(tool: &Arc<dyn Tool>) -> serde_json::Value {
@@ -353,20 +399,55 @@ fn install_context<'js>(
         (() => {
             const catalog = JSON.parse(globalThis.__nenjo_tool_catalog);
             const dispatch = globalThis.__nenjo_dispatch;
-            const buildNamespace = (entries) => {
+            const harness = JSON.parse(globalThis.__nenjo_harness);
+            const buildNamespace = (entries, nsName) => {
                 const ns = {};
                 for (const meta of entries) {
                     ns[meta.name] = async (args) =>
                         JSON.parse(await dispatch(meta.name, JSON.stringify(args ?? null)));
                 }
                 ns.list = () => entries;
-                return ns;
+                const nearest = (name) => {
+                    let best = null;
+                    for (const meta of entries) {
+                        if (meta.name === name || meta.name.endsWith("_" + name)) {
+                            if (best === null || meta.name.length < best.length) {
+                                best = meta.name;
+                            }
+                        }
+                    }
+                    return best;
+                };
+                return new Proxy(ns, {
+                    get(target, prop) {
+                        if (typeof prop === "symbol" || prop === "then" || prop === "toJSON") {
+                            return target[prop];
+                        }
+                        if (prop in target) {
+                            return target[prop];
+                        }
+                        const suggestion = nearest(prop);
+                        const hint = suggestion
+                            ? `did you mean ctx.${nsName}.${suggestion}?`
+                            : `call ctx.${nsName}.list() to enumerate methods`;
+                        throw new TypeError(
+                            `ctx.${nsName}.${prop} is not a function; ${hint}`
+                        );
+                    },
+                });
             };
             const ctxObj = {
-                mcp: buildNamespace(catalog.mcp),
-                runtime: buildNamespace(catalog.runtime),
-                harness: JSON.parse(globalThis.__nenjo_harness),
+                mcp: buildNamespace(catalog.mcp, "mcp"),
+                runtime: buildNamespace(catalog.runtime, "runtime"),
+                harness: harness ?? {},
                 log: (...parts) => globalThis.__nenjo_log(...parts),
+                list: () => ({
+                    namespaces: {
+                        mcp: catalog.mcp.map((meta) => meta.name),
+                        runtime: catalog.runtime.map((meta) => meta.name),
+                    },
+                    harnessKeys: harness ? Object.keys(harness) : [],
+                }),
             };
             globalThis.ctx = ctxObj;
         })();

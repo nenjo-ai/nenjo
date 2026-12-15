@@ -26,8 +26,25 @@ const PREVIEW_CHAR_LIMIT: usize = 2_000;
 /// Compatibility alias for older harness builders.
 pub type SessionEventLocks = Arc<DashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>;
 
+enum SessionEventTarget {
+    Granted(SessionLeaseGrant),
+    BestEffort {
+        session_id: Uuid,
+        owner_kind: SessionOwnerKind,
+    },
+}
+
+impl SessionEventTarget {
+    fn session_id(&self) -> Uuid {
+        match self {
+            Self::Granted(grant) => grant.session_id,
+            Self::BestEffort { session_id, .. } => *session_id,
+        }
+    }
+}
+
 struct SessionEventBatch {
-    grant: SessionLeaseGrant,
+    target: SessionEventTarget,
     events: Vec<SessionRuntimeEvent>,
     ack: Option<oneshot::Sender<std::result::Result<SessionWriteOutcome, String>>>,
 }
@@ -47,20 +64,56 @@ impl SessionEventWriter {
 
         tokio::spawn(async move {
             while let Some(batch) = rx.recv().await {
-                let outcome = if batch.events.is_empty() {
-                    Ok(SessionWriteOutcome { applied: 0 })
-                } else {
-                    runtime
-                        .record_batch(&batch.grant, batch.events)
-                        .await
-                        .map_err(|error| error.to_string())
+                let session_id = batch.target.session_id();
+                let outcome = match batch.target {
+                    SessionEventTarget::Granted(grant) => {
+                        if batch.events.is_empty() {
+                            Ok(SessionWriteOutcome { applied: 0 })
+                        } else {
+                            runtime
+                                .record_batch(&grant, batch.events)
+                                .await
+                                .map_err(|error| error.to_string())
+                        }
+                    }
+                    SessionEventTarget::BestEffort {
+                        session_id,
+                        owner_kind,
+                    } => {
+                        let request = SessionLeaseRequest {
+                            session_id,
+                            worker_id: "harness".to_string(),
+                            owner_kind,
+                            ttl: Duration::from_secs(120),
+                        };
+                        match runtime.acquire_session_lease(request).await {
+                            Ok(grant) => {
+                                let outcome = if batch.events.is_empty() {
+                                    Ok(SessionWriteOutcome { applied: 0 })
+                                } else {
+                                    runtime
+                                        .record_batch(&grant, batch.events)
+                                        .await
+                                        .map_err(|error| error.to_string())
+                                };
+                                if let Err(error) = runtime.release_session_lease(grant).await {
+                                    warn!(
+                                        error = %error,
+                                        session_id = %session_id,
+                                        "Failed to release best-effort session lease"
+                                    );
+                                }
+                                outcome
+                            }
+                            Err(error) => Err(error.to_string()),
+                        }
+                    }
                 };
 
                 if let Err(error) = &outcome {
                     warn!(
                         error,
-                        session_id = %batch.grant.session_id,
-                        lease_token = %batch.grant.lease_token,
+                        session_id = %session_id,
                         "Failed to record session event batch"
                     );
                 }
@@ -82,7 +135,7 @@ impl SessionEventWriter {
         if self
             .tx
             .send(SessionEventBatch {
-                grant,
+                target: SessionEventTarget::Granted(grant),
                 events,
                 ack: None,
             })
@@ -91,6 +144,38 @@ impl SessionEventWriter {
             warn!(
                 session_id = %session_id,
                 "Failed to enqueue session events because the writer task stopped"
+            );
+        }
+    }
+
+    /// Enqueue a best-effort batch behind every batch already queued.
+    ///
+    /// The writer task acquires the lease itself, so per-session event order
+    /// follows enqueue order instead of racing spawned lease acquisitions.
+    pub(crate) fn record_events_best_effort(
+        &self,
+        session_id: Uuid,
+        owner_kind: SessionOwnerKind,
+        events: Vec<SessionRuntimeEvent>,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        if self
+            .tx
+            .send(SessionEventBatch {
+                target: SessionEventTarget::BestEffort {
+                    session_id,
+                    owner_kind,
+                },
+                events,
+                ack: None,
+            })
+            .is_err()
+        {
+            warn!(
+                session_id = %session_id,
+                "Failed to enqueue best-effort session events because the writer task stopped"
             );
         }
     }
@@ -105,7 +190,7 @@ impl SessionEventWriter {
         if self
             .tx
             .send(SessionEventBatch {
-                grant,
+                target: SessionEventTarget::Granted(grant),
                 events,
                 ack: Some(ack_tx),
             })
@@ -377,7 +462,7 @@ where
     }
 
     pub async fn upsert_task(&self, upsert: TaskSessionUpsert) -> Result<bool> {
-        let session_id = upsert.task_id;
+        let session_id = upsert.session_id;
         let grant = self
             .acquire_lease(session_id, "harness", SessionOwnerKind::Task)
             .await?;
@@ -435,29 +520,9 @@ where
         session_id: Uuid,
         owner_kind: SessionOwnerKind,
         events: Vec<SessionRuntimeEvent>,
-    ) where
-        Runtime: 'static,
-    {
-        if events.is_empty() {
-            return;
-        }
-        let sessions = self.clone();
-        tokio::spawn(async move {
-            let Ok(grant) = sessions
-                .acquire_lease(session_id, "harness", owner_kind)
-                .await
-            else {
-                warn!(session_id = %session_id, "Skipping session events because lease could not be acquired");
-                return;
-            };
-            let result = sessions.record_events_and_wait(grant.clone(), events).await;
-            if let Err(error) = result {
-                warn!(error = %error, session_id = %session_id, "Failed to record best-effort session events");
-            }
-            if let Err(error) = sessions.release_lease(grant).await {
-                warn!(error = %error, session_id = %session_id, "Failed to release best-effort session lease");
-            }
-        });
+    ) {
+        self.event_writer
+            .record_events_best_effort(session_id, owner_kind, events);
     }
 }
 
@@ -484,7 +549,7 @@ pub fn chat_session_upsert_event(upsert: ChatSessionUpsert) -> SessionRuntimeEve
 
 pub fn task_session_upsert_event(upsert: TaskSessionUpsert) -> SessionRuntimeEvent {
     SessionRuntimeEvent::SessionUpsert(SessionUpsert {
-        session_id: upsert.task_id,
+        session_id: upsert.session_id,
         kind: SessionKind::Task,
         status: upsert.status,
         agent: upsert.agent,
@@ -623,6 +688,11 @@ pub fn replay_transcript_history(events: &[SessionTranscriptEvent]) -> Vec<Conve
             SessionTranscriptEventPayload::TurnInterrupted { reason } => Some(
                 ConversationMessage::developer(format!("Previous turn was interrupted: {reason}")),
             ),
+            SessionTranscriptEventPayload::SessionFailed { code, summary } => {
+                Some(ConversationMessage::developer(format!(
+                    "Previous session failed: {code}: {summary}"
+                )))
+            }
             _ => None,
         };
         let Some(message) = message else {
@@ -674,6 +744,7 @@ pub fn session_runtime_events_from_turn_event(
             .into_iter()
             .map(|payload| {
                 let turn_id = match &payload {
+                    SessionTranscriptEventPayload::SessionStarted { .. } => None,
                     SessionTranscriptEventPayload::ConversationMessage {
                         message: ConversationMessage::RuntimeContext(runtime_context),
                     } if runtime_context.scope() == RuntimeContextScope::Session => None,
@@ -688,6 +759,7 @@ pub fn session_runtime_events_from_turn_event(
                     | SessionTranscriptEventPayload::DelegationCompleted { .. }
                     | SessionTranscriptEventPayload::TurnCompleted { .. }
                     | SessionTranscriptEventPayload::TurnInterrupted { .. }
+                    | SessionTranscriptEventPayload::SessionFailed { .. }
                     | SessionTranscriptEventPayload::HistoryCompacted { .. } => context.turn_id,
                 };
                 SessionRuntimeEvent::Transcript(SessionTranscriptRecord {
@@ -719,11 +791,15 @@ pub fn transcript_payloads_from_turn_event(
         | nenjo::TurnEvent::ProviderRetryScheduled { .. }
         | nenjo::TurnEvent::ModelRequestCompleted { .. } => Vec::new(),
         nenjo::TurnEvent::AbilityStarted {
+            call_id,
+            parent_operation_id,
             ability_tool_name,
             ability_name,
             task_input,
             ..
         } => vec![SessionTranscriptEventPayload::AbilityStarted {
+            operation_id: call_id.clone(),
+            parent_operation_id: parent_operation_id.clone(),
             ability_tool_name: ability_tool_name.clone(),
             ability_name: ability_name.clone(),
             task_input: task_input.clone(),
@@ -753,12 +829,16 @@ pub fn transcript_payloads_from_turn_event(
             error_preview: result.error.as_deref().map(preview),
         }],
         nenjo::TurnEvent::AbilityCompleted {
+            call_id,
+            parent_operation_id,
             ability_tool_name,
             ability_name,
             success,
             final_output,
             ..
         } => vec![SessionTranscriptEventPayload::AbilityCompleted {
+            operation_id: call_id.clone(),
+            parent_operation_id: parent_operation_id.clone(),
             ability_tool_name: ability_tool_name.clone(),
             ability_name: ability_name.clone(),
             success: *success,
@@ -1514,17 +1594,23 @@ mod tests {
         let recorded_at = Utc::now();
         let payloads = vec![
             SessionTranscriptEventPayload::AbilityStarted {
+                operation_id: "call-1".into(),
+                parent_operation_id: None,
                 ability_tool_name: "use_ability".into(),
                 ability_name: "research".into(),
                 task_input: "find the source".into(),
             },
             SessionTranscriptEventPayload::AbilityCompleted {
+                operation_id: "call-1".into(),
+                parent_operation_id: None,
                 ability_tool_name: "use_ability".into(),
                 ability_name: "research".into(),
                 success: true,
                 final_output: "found it".into(),
             },
             SessionTranscriptEventPayload::AbilityStarted {
+                operation_id: "call-2".into(),
+                parent_operation_id: None,
                 ability_tool_name: "use_ability".into(),
                 ability_name: "writer".into(),
                 task_input: "draft a summary".into(),

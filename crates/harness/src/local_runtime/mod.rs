@@ -19,6 +19,7 @@ pub use record_store::FileSessionStore;
 pub use runtime::{DomainSessionRecovery, FileSessionRuntime, SessionRecoveryHandler};
 pub use session_search::{
     MAX_EVENTS_PER_SESSION, SessionCorpusVersion, SessionSearchBackend, SessionSearchCache,
-    SessionSearchDoc, SessionSearchFilter, SessionSearchHit, SessionSearchService, lexical_search,
+    SessionSearchDoc, SessionSearchFilter, SessionSearchHit, SessionSearchReport,
+    SessionSearchService, lexical_search,
 };
 pub use task_runtime_store::FileTaskRuntimeStore;

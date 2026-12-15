@@ -168,6 +168,7 @@ pub enum SessionRuntimeEvent {
     Checkpoint(CheckpointRecord),
     CheckpointUpdate(SessionCheckpointUpdate),
     Transition(SessionTransition),
+    Terminal(SessionTerminal),
 }
 
 impl SessionRuntimeEvent {
@@ -181,6 +182,7 @@ impl SessionRuntimeEvent {
             Self::Checkpoint(event) => event.session_id,
             Self::CheckpointUpdate(event) => event.session_id,
             Self::Transition(event) => event.session_id,
+            Self::Terminal(event) => event.session_id,
         }
     }
 
@@ -194,6 +196,7 @@ impl SessionRuntimeEvent {
             Self::Checkpoint(_) => SessionRuntimeEventType::Checkpoint,
             Self::CheckpointUpdate(_) => SessionRuntimeEventType::CheckpointUpdate,
             Self::Transition(_) => SessionRuntimeEventType::Transition,
+            Self::Terminal(_) => SessionRuntimeEventType::Terminal,
         }
     }
 }
@@ -208,6 +211,7 @@ pub enum SessionRuntimeEventType {
     Checkpoint,
     CheckpointUpdate,
     Transition,
+    Terminal,
 }
 
 #[derive(Debug, Clone)]
@@ -308,6 +312,15 @@ pub struct SessionTransition {
     pub status: SessionStatus,
 }
 
+/// Terminal status with a machine-readable failure reason.
+#[derive(Debug, Clone)]
+pub struct SessionTerminal {
+    pub session_id: Uuid,
+    pub status: SessionStatus,
+    pub reason_code: String,
+    pub reason_summary: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatSessionUpsert {
     pub session_id: Uuid,
@@ -320,6 +333,8 @@ pub struct ChatSessionUpsert {
 
 #[derive(Debug, Clone)]
 pub struct TaskSessionUpsert {
+    /// Per-execution session id; the parent task id stays in metadata.
+    pub session_id: Uuid,
     pub task_id: Uuid,
     pub status: SessionStatus,
     pub project: Option<String>,

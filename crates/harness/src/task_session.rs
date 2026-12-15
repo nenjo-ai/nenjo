@@ -5,15 +5,18 @@ use nenjo::memory::MemoryScope;
 use nenjo::routines::human_materialization::RoutineCheckpoint;
 use nenjo_sessions::{
     CheckpointPatch, ExecutionPhase, SessionCheckpointUpdate, SessionKind, SessionOwnerKind,
-    SessionRefs, SessionRuntimeEvent, SessionStatus, SessionTransition, SessionUpsert,
-    TaskSessionUpsert, WorktreeSnapshot,
+    SessionRefs, SessionRuntime, SessionRuntimeEvent, SessionStatus, SessionSummary,
+    SessionTerminal, SessionTranscriptAppend, SessionTranscriptEventPayload, SessionTransition,
+    SessionUpsert, TaskSessionUpsert, TranscriptQuery, TranscriptState, WorktreeSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::session::{TurnEventContext, session_runtime_events_from_turn_event};
+use crate::session::{
+    TurnEventContext, session_runtime_events_from_turn_event, task_session_upsert_event,
+};
 use crate::{Harness, ProviderRuntime};
 
 /// Namespaced execution-owned payload stored in a generic session checkpoint.
@@ -51,10 +54,115 @@ pub fn task_memory_namespace(agent_name: Option<&str>, project_slug: &str) -> Op
 /// Identity and durable state for one task session upsert.
 #[derive(Clone)]
 pub struct TaskSessionRecord<'a> {
+    /// Per-execution session id; `task_id` remains the parent task.
+    pub session_id: Uuid,
     pub task_id: Uuid,
     pub memory_namespace: Option<&'a str>,
     pub execution_run_id: Uuid,
     pub status: SessionStatus,
+    pub title: Option<&'a str>,
+    pub error_code: Option<&'a str>,
+    pub error_summary: Option<&'a str>,
+}
+
+/// Build the terminal transcript and status events for a failed session.
+pub fn session_failed_events(
+    session_id: Uuid,
+    code: &str,
+    summary: &str,
+) -> Vec<SessionRuntimeEvent> {
+    let summary = SessionSummary::bounded(summary, SessionSummary::ERROR_SUMMARY_MAX_CHARS);
+    vec![
+        SessionRuntimeEvent::TranscriptAppend(SessionTranscriptAppend {
+            session_id,
+            turn_id: None,
+            payload: SessionTranscriptEventPayload::SessionFailed {
+                code: code.to_string(),
+                summary: summary.clone(),
+            },
+            transcript_state: TranscriptState::Clean,
+        }),
+        SessionRuntimeEvent::Terminal(SessionTerminal {
+            session_id,
+            status: SessionStatus::Failed,
+            reason_code: code.to_string(),
+            reason_summary: summary,
+        }),
+    ]
+}
+
+/// Classify a failure into a machine-readable code.
+///
+/// `has_turn_activity` is false when the transcript contains only the initial
+/// `SessionStarted` event, which distinguishes a pre-start failure from a
+/// mid-run failure.
+pub fn classify_failure(message: &str, has_turn_activity: bool) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("budget") || lower.contains("max_tokens") || lower.contains("token limit") {
+        "budget_exhausted"
+    } else if lower.contains("provider")
+        || lower.contains("openai")
+        || lower.contains("anthropic")
+        || lower.contains("model request")
+        || lower.contains("model returned")
+    {
+        "model_provider_error"
+    } else if !has_turn_activity {
+        "failed_before_start"
+    } else {
+        "internal"
+    }
+}
+
+/// Classify a failure using the persisted transcript to decide whether any
+/// turn activity happened before the failure.
+pub async fn failure_code<SessionRt>(
+    sessions: &crate::HarnessSessions<SessionRt>,
+    session_id: Uuid,
+    message: &str,
+) -> &'static str
+where
+    SessionRt: SessionRuntime + 'static,
+{
+    let has_turn_activity = match sessions
+        .read_transcript(
+            session_id,
+            TranscriptQuery {
+                after_seq: None,
+                limit: Some(16),
+            },
+        )
+        .await
+    {
+        Ok(events) => events.iter().any(|event| {
+            !matches!(
+                &event.payload,
+                SessionTranscriptEventPayload::SessionStarted { .. }
+            )
+        }),
+        Err(_) => true,
+    };
+    classify_failure(message, has_turn_activity)
+}
+
+/// Build the terminal transcript and status events for a cancelled session.
+pub fn session_cancelled_events(session_id: Uuid, reason: &str) -> Vec<SessionRuntimeEvent> {
+    vec![
+        SessionRuntimeEvent::TranscriptAppend(SessionTranscriptAppend {
+            session_id,
+            turn_id: None,
+            payload: SessionTranscriptEventPayload::TurnInterrupted {
+                reason: reason.to_string(),
+            },
+            transcript_state: TranscriptState::Clean,
+        }),
+        SessionRuntimeEvent::Terminal(SessionTerminal {
+            session_id,
+            status: SessionStatus::Cancelled,
+            reason_code: "cancelled".to_string(),
+            reason_summary: reason.to_string(),
+        }),
+    ]
 }
 
 /// Whether a task-session write must finish before execution continues.
@@ -79,6 +187,7 @@ where
     SessionRt: nenjo_sessions::SessionRuntime + 'static,
 {
     let upsert = TaskSessionUpsert {
+        session_id: params.session_id,
         task_id: params.task_id,
         status: params.status,
         project: (!project_slug.is_empty()).then(|| project_slug.to_string()),
@@ -90,21 +199,40 @@ where
             "source": "harness_task",
             "project_slug": project_slug,
             "agent_name": agent_name,
+            "task_id": params.task_id,
+            "title": params.title,
+            "error_code": params.error_code,
+            "error_summary": params.error_summary,
         }),
     };
+    let mut events = vec![task_session_upsert_event(upsert.clone())];
+    if params.status == SessionStatus::Failed {
+        events.extend(session_failed_events(
+            params.session_id,
+            params.error_code.unwrap_or("failed"),
+            params
+                .error_summary
+                .unwrap_or("task session failed without a recorded error"),
+        ));
+    }
 
     match mode {
         SessionUpsertMode::Await => {
             harness.sessions().upsert_task(upsert).await?;
+            if params.status == SessionStatus::Failed {
+                harness.sessions().record_events_best_effort(
+                    params.session_id,
+                    SessionOwnerKind::Task,
+                    events.split_off(1),
+                );
+            }
         }
         SessionUpsertMode::Spawn => {
-            let harness = harness.clone();
-            let task_id = params.task_id;
-            tokio::spawn(async move {
-                if let Err(error) = harness.sessions().upsert_task(upsert).await {
-                    warn!(error = %error, task_id = %task_id, "Failed to upsert task session");
-                }
-            });
+            harness.sessions().record_events_best_effort(
+                params.session_id,
+                SessionOwnerKind::Task,
+                events,
+            );
         }
     }
     Ok(())
@@ -297,10 +425,63 @@ pub async fn transition_task_session<P, SessionRt>(
 
 #[cfg(test)]
 mod tests {
-    use nenjo_sessions::SessionRuntimeEvent;
+    use nenjo_sessions::{SessionRuntimeEvent, SessionStatus};
     use uuid::Uuid;
 
-    use super::{RoutineStepSessionRecord, routine_step_session_upsert_event};
+    use super::{
+        RoutineStepSessionRecord, TaskSessionUpsert, classify_failure,
+        routine_step_session_upsert_event, task_session_upsert_event,
+    };
+
+    #[test]
+    fn failure_classification_distinguishes_pre_start_and_provider_errors() {
+        assert_eq!(classify_failure("boom", false), "failed_before_start");
+        assert_eq!(classify_failure("boom", true), "internal");
+        assert_eq!(
+            classify_failure("model provider returned 500", true),
+            "model_provider_error"
+        );
+        assert_eq!(
+            classify_failure("token budget exhausted", true),
+            "budget_exhausted"
+        );
+    }
+
+    #[test]
+    fn task_session_upsert_uses_execution_run_id_as_session_identity() {
+        let task_id = Uuid::new_v4();
+        let first_run = Uuid::new_v4();
+        let second_run = Uuid::new_v4();
+        let upsert = |session_id| {
+            task_session_upsert_event(TaskSessionUpsert {
+                session_id,
+                task_id,
+                status: SessionStatus::Active,
+                project: Some("core".to_string()),
+                agent: Some("tester".to_string()),
+                routine: None,
+                execution_run_id: session_id,
+                memory_namespace: None,
+                metadata: serde_json::Value::Null,
+            })
+        };
+        let first = upsert(first_run);
+        let second = upsert(second_run);
+        let session_id = |event: &SessionRuntimeEvent| match event {
+            SessionRuntimeEvent::SessionUpsert(upsert) => upsert.session_id,
+            _ => panic!("expected session upsert"),
+        };
+        assert_eq!(session_id(&first), first_run);
+        assert_eq!(session_id(&second), second_run);
+        assert_ne!(session_id(&first), session_id(&second));
+        match first {
+            SessionRuntimeEvent::SessionUpsert(upsert) => {
+                assert_eq!(upsert.task_id, Some(task_id));
+                assert_eq!(upsert.execution_run_id, Some(first_run));
+            }
+            _ => unreachable!(),
+        }
+    }
 
     #[test]
     fn routine_step_session_uses_step_run_id_with_parent_task_metadata() {

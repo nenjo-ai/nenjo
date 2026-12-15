@@ -175,12 +175,6 @@ async fn wait_for_operations(
     manager: &AsyncOpManager,
     args: WaitOperationsArgs,
 ) -> AsyncControlResult<AsyncOpWaitResult> {
-    if !manager
-        .has_open_model_visible_matching(args.kind, AsyncControl::Wait)
-        .await
-    {
-        return AsyncControlResult::no_matching_operations();
-    }
     let wait = manager.wait(
         args.seconds,
         AsyncOpWaitFilter::control(AsyncControl::Wait, args.kind),
@@ -197,6 +191,15 @@ async fn wait_for_operations(
     } else {
         wait.await
     };
+    if result.updates.is_empty() {
+        let open_operations = manager.open_model_visible_count().await;
+        let matched_operations = manager.matching_count(args.kind, AsyncControl::Wait).await;
+        return AsyncControlResult::no_matching_operations_with_counts(
+            open_operations,
+            matched_operations,
+            result.elapsed_seconds,
+        );
+    }
     AsyncControlResult::from_parts(vec![result], Vec::new())
 }
 

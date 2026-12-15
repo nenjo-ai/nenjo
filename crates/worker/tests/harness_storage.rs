@@ -316,6 +316,6 @@ async fn worker_session_runtime_persists_harness_events_under_state_events() {
         record.refs.checkpoint_ref.as_deref(),
         Some(checkpoint_ref.as_str())
     );
-    assert_eq!(record.summary.last_transcript_seq, 1);
+    assert_eq!(record.summary.last_transcript_seq, 2);
     assert_eq!(record.summary.last_checkpoint_seq, 1);
 }
