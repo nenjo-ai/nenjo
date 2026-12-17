@@ -7,16 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-
-- Add the `read_pdf_pages` worker tool: bounded, page-cited reads of large PDF artifacts in chunks of at most 8 pages per call, with a `text` view (embedded text, no image route required) and an `image` view (page renders as typed model inputs).
-- Inject a static `<context-budget>` guidance fragment once per session epoch as part of the session-control context (byte-stable for prompt caching). Each LLM call appends a compact `<context-budget>` control message (`scope="turn-usage"`) reporting window tokens, the configured compaction trigger percent, and estimated usage percent. Agents are instructed to persist progress to a workspace file or memory before compaction replaces older detail with summaries.
-- `read_artifact` on a PDF now steers toward `read_pdf_pages`: the `view='text'` error names the paginated tool, and the `view='automatic'` attachment text for PDF artifacts appends one line pointing to it.
-
 ### Changed
 
 - Existing session transcripts, trace rows, and stream frames remain readable across the operation-id and task-session identity changes: legacy ability events without `operation_id`, legacy `message_compacted` trace phases, and legacy `MessageCompacted` stream frames are accepted, and task execution lookup falls back to historical `task_id`-keyed sessions.
-- A current-turn PDF whose page count exceeds the configured inline limit no longer fails the request: the worker attaches nothing and instructs the agent to iterate with `read_pdf_pages`, write page-cited per-chunk notes to a workspace file or `save_memory`, and upload a large final report as an artifact instead of replying inline.
 - PDF page renders now count against the aggregate typed-input budget; renders that exceed the remaining budget are omitted with a `read_pdf_pages` notice.
 - `shell` timeout is configurable via `shell.timeout_secs` (default 60, maximum 3600). Timeout results include `stdout`, `stderr`, `partial`, `timeout_secs`, and a hint.
 - `session_list` reports `truncated` and `limit`, and each row carries `task_id` and `execution_run_id`.
@@ -28,6 +21,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Async waits report `requested_seconds`, `cap_seconds`, and per-operation `wait_budget_exhausted` with a terminal reason.
 - Notification sends expose `notification_id`, `scope`, `recipient`, and `delivery`; delivery transitions are persisted. Agent-scoped notification history is available via `list_notifications(agent=...)`.
 - External MCP connector resolution failures now fail reconciliation loudly instead of silently skipping the server.
+
+## [0.46.0](https://github.com/nenjo-ai/nenjo/compare/v0.45.0...v0.46.0) - 2026-12-13
+
+### Added
+
+- *(nenjo,worker)* bounded, page-cited PDF reads and context budget visibility ([#144](https://github.com/nenjo-ai/nenjo/pull/144))
+
+### Other
+
+- Finalized core feature improvements ([#56](https://github.com/nenjo-ai/nenjo/pull/56))
+
+### Added
+
+- Add the `read_pdf_pages` worker tool: bounded, page-cited reads of large PDF artifacts in chunks of at most 8 pages per call, with a `text` view (embedded text, no image route required) and an `image` view (page renders as typed model inputs).
+- Inject a static `<context-budget>` guidance fragment once per session epoch as part of the session-control context (byte-stable for prompt caching). Each LLM call appends a compact `<context-budget>` control message (`scope="turn-usage"`) reporting window tokens, the configured compaction trigger percent, and estimated usage percent. Agents are instructed to persist progress to a workspace file or memory before compaction replaces older detail with summaries.
+- `read_artifact` on a PDF now steers toward `read_pdf_pages`: the `view='text'` error names the paginated tool, and the `view='automatic'` attachment text for PDF artifacts appends one line pointing to it.
+
+### Changed
+
+- A current-turn PDF whose page count exceeds the configured inline limit no longer fails the request: the worker attaches nothing and instructs the agent to iterate with `read_pdf_pages`, write page-cited per-chunk notes to a workspace file or `save_memory`, and upload a large final report as an artifact instead of replying inline.
 
 ## [0.45.0](https://github.com/nenjo-ai/nenjo/compare/v0.44.0...v0.45.0) - 2026-12-11
 
