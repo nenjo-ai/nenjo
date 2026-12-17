@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use nenjo::types::GitContext;
+use nenjo_harness::task_session::task_session_for_execution;
 use nenjo_harness::{Harness, ProviderRuntime};
 use nenjo_sessions::{CheckpointQuery, WorktreeSnapshot};
 use tracing::warn;
@@ -12,17 +13,21 @@ use crate::runtime::GitLocks;
 
 pub(super) async fn restore_task_git_context<P, SessionRt>(
     harness: &Harness<P, SessionRt>,
+    execution_run_id: Uuid,
     task_id: Uuid,
 ) -> Option<GitContext>
 where
     P: ProviderRuntime,
     SessionRt: nenjo_sessions::SessionRuntime + 'static,
 {
-    let record = harness.sessions().get(task_id).await.ok().flatten()?;
+    let record = task_session_for_execution(&harness.sessions(), execution_run_id, task_id)
+        .await
+        .ok()
+        .flatten()?;
     let _checkpoint_ref = record.refs.checkpoint_ref?;
     let checkpoint = harness
         .sessions()
-        .latest_checkpoint(task_id, CheckpointQuery::default())
+        .latest_checkpoint(record.session_id, CheckpointQuery::default())
         .await
         .ok()
         .flatten()?;

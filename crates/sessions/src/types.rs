@@ -163,6 +163,9 @@ pub enum SessionTranscriptEventPayload {
     },
     AbilityStarted {
         /// Tool call id that identifies this ability operation.
+        ///
+        /// Absent in transcripts persisted before operation ids were added.
+        #[serde(default)]
         operation_id: String,
         /// Enclosing ability operation for nested abilities.
         parent_operation_id: Option<String>,
@@ -171,6 +174,7 @@ pub enum SessionTranscriptEventPayload {
         task_input: String,
     },
     AbilityCompleted {
+        #[serde(default)]
         operation_id: String,
         parent_operation_id: Option<String>,
         ability_tool_name: String,
@@ -267,4 +271,65 @@ pub struct WorktreeSnapshot {
     pub branch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_branch: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionTranscriptEvent;
+    use super::SessionTranscriptEventPayload;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn legacy_ability_transcript_events_deserialize_without_operation_id() {
+        let session_id = Uuid::new_v4();
+        let started: SessionTranscriptEvent = serde_json::from_value(json!({
+            "session_id": session_id,
+            "seq": 1,
+            "recorded_at": "2026-12-01T00:00:00Z",
+            "type": "ability_started",
+            "ability_tool_name": "use_ability",
+            "ability_name": "research",
+            "task_input": "find the source"
+        }))
+        .expect("pre-operation-id ability_started must remain readable");
+        match started.payload {
+            SessionTranscriptEventPayload::AbilityStarted {
+                operation_id,
+                parent_operation_id,
+                ability_name,
+                ..
+            } => {
+                assert!(operation_id.is_empty());
+                assert!(parent_operation_id.is_none());
+                assert_eq!(ability_name, "research");
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        let completed: SessionTranscriptEvent = serde_json::from_value(json!({
+            "session_id": session_id,
+            "seq": 2,
+            "recorded_at": "2026-12-01T00:00:01Z",
+            "type": "ability_completed",
+            "ability_tool_name": "use_ability",
+            "ability_name": "research",
+            "success": true,
+            "final_output": "found"
+        }))
+        .expect("pre-operation-id ability_completed must remain readable");
+        match completed.payload {
+            SessionTranscriptEventPayload::AbilityCompleted {
+                operation_id,
+                parent_operation_id,
+                ability_name,
+                ..
+            } => {
+                assert!(operation_id.is_empty());
+                assert!(parent_operation_id.is_none());
+                assert_eq!(ability_name, "research");
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
 }

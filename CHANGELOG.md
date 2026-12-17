@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Existing session transcripts, trace rows, and stream frames remain readable across the operation-id and task-session identity changes: legacy ability events without `operation_id`, legacy `message_compacted` trace phases, and legacy `MessageCompacted` stream frames are accepted, and task execution lookup falls back to historical `task_id`-keyed sessions.
 - A current-turn PDF whose page count exceeds the configured inline limit no longer fails the request: the worker attaches nothing and instructs the agent to iterate with `read_pdf_pages`, write page-cited per-chunk notes to a workspace file or `save_memory`, and upload a large final report as an artifact instead of replying inline.
 - PDF page renders now count against the aggregate typed-input budget; renders that exceed the remaining budget are omitted with a `read_pdf_pages` notice.
 - `shell` timeout is configurable via `shell.timeout_secs` (default 60, maximum 3600). Timeout results include `stdout`, `stderr`, `partial`, `timeout_secs`, and a hint.

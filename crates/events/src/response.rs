@@ -526,6 +526,10 @@ fn default_chat_stream_error_code() -> ChatStreamErrorCode {
     ChatStreamErrorCode::Internal
 }
 
+fn default_compaction_level() -> String {
+    "unknown".to_string()
+}
+
 /// Events streamed during agent execution and bridged to clients by the platform.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event_type", content = "data")]
@@ -809,15 +813,22 @@ pub enum StreamEvent {
     /// A compaction level rewrote the conversation. `level` is the
     /// snake_case name of the compaction strategy; `ai_assisted` marks
     /// rewrites produced by the model (visible as an AI-authored event).
+    #[serde(alias = "MessageCompacted")]
     CompactionApplied {
+        #[serde(default)]
         run_id: String,
+        #[serde(default = "default_compaction_level")]
         level: String,
+        #[serde(default)]
         ai_assisted: bool,
         messages_before: usize,
         messages_after: usize,
+        #[serde(default)]
         estimated_tokens_before: usize,
+        #[serde(default)]
         estimated_tokens_after: usize,
         /// Percent of the raw model context window consumed after this pass.
+        #[serde(default)]
         percent_used: u8,
     },
 
@@ -1675,5 +1686,35 @@ mod tests {
         let parsed: Envelope = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.message_id, env.message_id);
         assert_eq!(parsed.attempt, 1);
+    }
+
+    #[test]
+    fn stream_event_accepts_legacy_message_compacted_payload() {
+        let event: StreamEvent = serde_json::from_str(
+            r#"{"event_type":"MessageCompacted","data":{"messages_before":12,"messages_after":3}}"#,
+        )
+        .expect("legacy MessageCompacted frames must remain decodable");
+        match event {
+            StreamEvent::CompactionApplied {
+                run_id,
+                level,
+                ai_assisted,
+                messages_before,
+                messages_after,
+                estimated_tokens_before,
+                estimated_tokens_after,
+                percent_used,
+            } => {
+                assert!(run_id.is_empty());
+                assert_eq!(level, "unknown");
+                assert!(!ai_assisted);
+                assert_eq!(messages_before, 12);
+                assert_eq!(messages_after, 3);
+                assert_eq!(estimated_tokens_before, 0);
+                assert_eq!(estimated_tokens_after, 0);
+                assert_eq!(percent_used, 0);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }
