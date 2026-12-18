@@ -596,7 +596,10 @@ async fn worker_factory_skill_mcp_proxy_requires_skill_activation() {
         metadata: serde_json::Value::Null,
     };
     let external_mcp = Arc::new(crate::external_mcp::ExternalMcpPool::new());
-    external_mcp.reconcile(std::slice::from_ref(&server)).await;
+    external_mcp
+        .reconcile(std::slice::from_ref(&server))
+        .await
+        .unwrap();
     let registry = Arc::new(crate::skills::SkillRegistry::default());
     registry.reconcile(&[skill], &[]);
 
@@ -697,7 +700,10 @@ async fn worker_factory_resolves_assigned_mcp_server_by_canonical_slug() {
         }),
     };
     let external_mcp = Arc::new(crate::external_mcp::ExternalMcpPool::new());
-    external_mcp.reconcile(std::slice::from_ref(&server)).await;
+    external_mcp
+        .reconcile(std::slice::from_ref(&server))
+        .await
+        .unwrap();
     let security = SecurityPolicy::with_workspace_dir(config.workspace_dir.clone());
     let auth_provider = Arc::new(WorkerAuthProvider::load_or_create(root.join("crypto")).unwrap());
     let platform = test_platform_services(&config, auth_provider);
@@ -1987,6 +1993,74 @@ async fn worker_factory_hides_session_history_without_backend() {
 }
 
 #[tokio::test]
+async fn worker_factory_hides_http_request_without_allowed_hosts() {
+    let temp = tempdir().unwrap();
+    let base = crate::config::Config {
+        workspace_dir: temp.path().join("workspace"),
+        state_dir: temp.path().join("state"),
+        manifests_dir: temp.path().join("manifests"),
+        backend_api_url: Some("http://localhost:3001".into()),
+        api_key: "test-api-key".into(),
+        ..Default::default()
+    };
+    let agent = AgentManifest {
+        name: "tester".into(),
+        slug: Slug::derive("test-agent"),
+        description: None,
+        prompt_config: PromptConfig::default(),
+        color: None,
+        model: None,
+        domains: vec![],
+        platform_scopes: vec![],
+        mcp_servers: vec![],
+        script_tools: Vec::new(),
+        media: Vec::new(),
+        abilities: vec![],
+        prompt_locked: false,
+        source_type: None,
+        metadata: serde_json::json!({}),
+    };
+    let make_factory = |config: crate::config::Config| {
+        let security = SecurityPolicy::with_workspace_dir(config.workspace_dir.clone());
+        let external_mcp = Arc::new(crate::external_mcp::ExternalMcpPool::new());
+        let auth_provider =
+            Arc::new(WorkerAuthProvider::load_or_create(temp.path().join("crypto")).unwrap());
+        let platform = test_platform_services(&config, auth_provider);
+        WorkerToolFactory::new(security, NativeRuntime, config, platform, external_mcp)
+    };
+    let names = |tools: Vec<Arc<dyn nenjo::Tool>>| {
+        tools
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let mut hidden_config = base.clone();
+    hidden_config.http_request = crate::config::HttpRequestConfig {
+        enabled: true,
+        allowed_hosts: Vec::new(),
+        ..Default::default()
+    };
+    let hidden = names(make_factory(hidden_config).create_tools(&agent).await);
+    assert!(
+        !hidden.iter().any(|name| name == "http_request"),
+        "http_request must be hidden without an allowlist, got: {hidden:?}"
+    );
+
+    let mut exposed_config = base;
+    exposed_config.http_request = crate::config::HttpRequestConfig {
+        enabled: true,
+        allowed_hosts: vec!["example.com".into()],
+        ..Default::default()
+    };
+    let exposed = names(make_factory(exposed_config).create_tools(&agent).await);
+    assert!(
+        exposed.iter().any(|name| name == "http_request"),
+        "http_request must be exposed with an allowlist, got: {exposed:?}"
+    );
+}
+
+#[tokio::test]
 async fn worker_factory_exposes_session_history_with_backend() {
     let temp = tempdir().unwrap();
     let config = crate::config::Config {
@@ -2146,6 +2220,20 @@ async fn session_history_tools_list_paginate_read_and_search() {
     let page: serde_json::Value = serde_json::from_str(&result.output.text_content()).unwrap();
     assert_eq!(page["sessions"].as_array().unwrap().len(), 1);
     assert!(page["next_cursor"].is_string());
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["limit"], 1);
+    assert_eq!(page["requested_limit"], 1);
+    assert_eq!(page["limit_cap"], 50);
+
+    let oversized = tool("session_list")
+        .execute(serde_json::json!({ "limit": 999 }))
+        .await
+        .unwrap();
+    let oversized: serde_json::Value =
+        serde_json::from_str(&oversized.output.text_content()).unwrap();
+    assert_eq!(oversized["limit"], 50);
+    assert_eq!(oversized["requested_limit"], 999);
+    assert_eq!(oversized["limit_cap"], 50);
     let cursor = page["next_cursor"].as_str().unwrap().to_string();
 
     // Pagination resumes without overlap or loss.
@@ -2164,6 +2252,22 @@ async fn session_history_tools_list_paginate_read_and_search() {
         .map(|row| row["session_id"].as_str().unwrap())
         .collect();
     assert!(listed_ids.contains(&unrelated_session.to_string().as_str()));
+
+    // Invalid timestamps are rejected instead of silently dropping the filter.
+    let invalid = tool("session_list")
+        .execute(serde_json::json!({ "after": "2026-12-01T03:00:" }))
+        .await
+        .unwrap();
+    assert!(!invalid.success);
+    assert!(
+        invalid
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("RFC3339"),
+        "{:?}",
+        invalid.error
+    );
 
     // Kind filter.
     let result = tool("session_list")
@@ -2189,7 +2293,10 @@ async fn session_history_tools_list_paginate_read_and_search() {
             .all(|row| row["session_id"].as_str().unwrap() == compaction_session.to_string())
     );
     assert!(rows.iter().any(|row| row["hit_seq"].as_u64() == Some(0)));
-    assert!(rows.iter().any(|row| row["hit_seq"].as_u64() == Some(1)));
+    assert!(
+        rows.iter()
+            .any(|row| row["hit_seq"].as_u64().unwrap_or(0) >= 1)
+    );
     assert!(rows[0]["score"].as_f64().unwrap() > 0.0);
     assert!(!rows[0]["matched_fields"].as_array().unwrap().is_empty());
     assert!(!rows[0]["excerpt"].as_str().unwrap().is_empty());
@@ -2229,15 +2336,16 @@ async fn session_history_tools_list_paginate_read_and_search() {
 
     // Read: events bounded, previews present, next_seq continues.
     let result = tool("session_read")
-        .execute(serde_json::json!({ "session_id": compaction_session, "limit": 1 }))
+        .execute(serde_json::json!({ "session_id": compaction_session, "limit": 2 }))
         .await
         .unwrap();
     let read: serde_json::Value = serde_json::from_str(&result.output.text_content()).unwrap();
     let events = read["events"].as_array().unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(events[0]["payload"]["type"], "conversation_message");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["payload"]["type"], "session_started");
+    assert_eq!(events[1]["payload"]["type"], "conversation_message");
     assert!(
-        events[0]["payload"]["text"]
+        events[1]["payload"]["text"]
             .as_str()
             .unwrap()
             .contains("compaction")
@@ -2259,6 +2367,131 @@ async fn session_history_tools_list_paginate_read_and_search() {
         .await
         .unwrap();
     assert!(!result.success);
+}
+
+#[tokio::test]
+async fn session_read_projects_tool_names_and_runtime_context() {
+    use nenjo_sessions::{
+        SessionLeaseRequest, SessionOwnerKind, SessionRuntime, SessionRuntimeEvent,
+        SessionTranscriptAppend, SessionTranscriptEventPayload, SessionUpsert, TranscriptState,
+    };
+
+    let temp = tempdir().unwrap();
+    let runtime = Arc::new(crate::sessions::WorkerSessionRuntime::with_host(
+        crate::sessions::WorkerSessionStores::new(temp.path()),
+        "history-it",
+    )) as Arc<dyn nenjo_sessions::SessionRuntime>;
+    let session_id = uuid::Uuid::new_v4();
+    let grant = runtime
+        .acquire_session_lease(SessionLeaseRequest {
+            session_id,
+            worker_id: "history-it".to_string(),
+            owner_kind: SessionOwnerKind::Task,
+            ttl: std::time::Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+    runtime
+        .record_batch(
+            &grant,
+            vec![
+                SessionRuntimeEvent::SessionUpsert(SessionUpsert {
+                    session_id,
+                    kind: nenjo_sessions::SessionKind::Task,
+                    status: nenjo_sessions::SessionStatus::Completed,
+                    agent: Some("tester".to_string()),
+                    project: Some("demo".to_string()),
+                    task_id: Some(session_id),
+                    routine: None,
+                    execution_run_id: None,
+                    parent_session_id: None,
+                    lease: None,
+                    memory_namespace: None,
+                    refs: Default::default(),
+                    metadata: serde_json::Value::Null,
+                }),
+                SessionRuntimeEvent::TranscriptAppend(SessionTranscriptAppend {
+                    session_id,
+                    turn_id: None,
+                    payload: SessionTranscriptEventPayload::ConversationMessage {
+                        message: nenjo_models::ConversationMessage::assistant_tool_calls(
+                            None,
+                            vec![nenjo_tool_api::ToolCall {
+                                id: "call-1".to_string(),
+                                name: "list_models".to_string(),
+                                arguments: "{}".to_string(),
+                            }],
+                        ),
+                    },
+                    transcript_state: TranscriptState::MidTurn,
+                }),
+                SessionRuntimeEvent::TranscriptAppend(SessionTranscriptAppend {
+                    session_id,
+                    turn_id: None,
+                    payload: SessionTranscriptEventPayload::ConversationMessage {
+                        message: nenjo_models::ConversationMessage::runtime_context(
+                            nenjo_models::RuntimeContextMessage::session_control("context"),
+                        ),
+                    },
+                    transcript_state: TranscriptState::MidTurn,
+                }),
+                SessionRuntimeEvent::TranscriptAppend(SessionTranscriptAppend {
+                    session_id,
+                    turn_id: None,
+                    payload: SessionTranscriptEventPayload::ToolCalls {
+                        parent_tool_name: None,
+                        parent_operation_id: None,
+                        tool_names: vec!["list_models".to_string()],
+                        text_preview: Some("{}".to_string()),
+                    },
+                    transcript_state: TranscriptState::MidTurn,
+                }),
+            ],
+        )
+        .await
+        .unwrap();
+    runtime.release_session_lease(grant).await.unwrap();
+
+    let tools = crate::tools::session_history::session_history_tools(runtime, None);
+    let read = tools
+        .iter()
+        .find(|tool| tool.name() == "session_read")
+        .expect("session_read tool");
+    let result = read
+        .execute(serde_json::json!({ "session_id": session_id }))
+        .await
+        .unwrap();
+    assert!(result.success);
+    let value: serde_json::Value = serde_json::from_str(&result.output.text_content()).unwrap();
+    let events = value["events"].as_array().unwrap();
+
+    let assistant = events
+        .iter()
+        .find(|event| {
+            event["payload"]["type"] == "conversation_message"
+                && event["payload"]["tool_names"].is_array()
+        })
+        .expect("assistant tool call message");
+    assert_eq!(
+        assistant["payload"]["tool_names"],
+        serde_json::json!(["list_models"])
+    );
+
+    let tool_calls = events
+        .iter()
+        .find(|event| event["payload"]["type"] == "tool_calls")
+        .expect("tool_calls event");
+    assert_eq!(
+        tool_calls["payload"]["tool_names"],
+        serde_json::json!(["list_models"])
+    );
+
+    let context = events
+        .iter()
+        .find(|event| event["payload"]["type"] == "runtime_context")
+        .expect("runtime context event");
+    assert_eq!(context["payload"]["scope"], "session");
+    assert_eq!(context["payload"]["authority"], "control");
 }
 
 #[tokio::test]
@@ -2410,6 +2643,7 @@ async fn session_search_finds_errored_tool_calls_by_status() {
                             turn_id: None,
                             payload: SessionTranscriptEventPayload::ToolResult {
                                 parent_tool_name: None,
+                                parent_operation_id: None,
                                 tool_name: "shell".to_string(),
                                 success,
                                 output_preview: if success { Some(text.clone()) } else { None },

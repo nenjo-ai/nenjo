@@ -542,17 +542,21 @@ where
         TurnEvent::ToolCallStart {
             batch_id,
             parent_tool_name,
+            parent_operation_id,
             calls,
         } => {
             let _ = parent_tx.send(TurnEvent::ToolCallStart {
                 batch_id,
                 parent_tool_name: parent_tool_name.or_else(|| Some(operation.operation_id.clone())),
+                parent_operation_id: parent_operation_id
+                    .or_else(|| Some(operation.operation_id.clone())),
                 calls,
             });
         }
         TurnEvent::ToolCallEnd {
             batch_id,
             parent_tool_name,
+            parent_operation_id,
             tool_call_id,
             tool_name,
             tool_args,
@@ -562,6 +566,8 @@ where
             let _ = parent_tx.send(TurnEvent::ToolCallEnd {
                 batch_id,
                 parent_tool_name: parent_tool_name.or_else(|| Some(operation.operation_id.clone())),
+                parent_operation_id: parent_operation_id
+                    .or_else(|| Some(operation.operation_id.clone())),
                 tool_call_id,
                 tool_name,
                 tool_args,

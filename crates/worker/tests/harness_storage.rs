@@ -238,6 +238,7 @@ async fn worker_session_runtime_persists_harness_events_under_state_events() {
             agent_name: Some("test-agent".to_string()),
             tool_name: None,
             parent_tool_name: None,
+            parent_operation_id: None,
             ability_name: None,
             target_agent_id: None,
             target_agent_name: None,
@@ -316,6 +317,6 @@ async fn worker_session_runtime_persists_harness_events_under_state_events() {
         record.refs.checkpoint_ref.as_deref(),
         Some(checkpoint_ref.as_str())
     );
-    assert_eq!(record.summary.last_transcript_seq, 1);
+    assert_eq!(record.summary.last_transcript_seq, 2);
     assert_eq!(record.summary.last_checkpoint_seq, 1);
 }

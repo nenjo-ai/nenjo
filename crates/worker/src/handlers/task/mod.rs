@@ -20,9 +20,10 @@ use nenjo_harness::events::HarnessEvent;
 use nenjo_harness::registry::{ActiveExecution, ExecutionKind, ExecutionRegistry};
 use nenjo_harness::request::TaskRequest;
 use nenjo_harness::task_session::{
-    RoutineStepSessionRecord, SessionUpsertMode, TaskSessionRecord, record_routine_step_turn_event,
-    task_memory_namespace, transition_routine_step_session, transition_task_session,
-    update_task_checkpoint, upsert_task_session,
+    RoutineStepSessionRecord, SessionUpsertMode, TaskSessionRecord, classify_failure,
+    record_routine_step_turn_event, task_memory_namespace, task_session_for_execution,
+    transition_routine_step_session, transition_task_session, update_task_checkpoint,
+    upsert_task_session,
 };
 use nenjo_harness::{Harness, ProviderRuntime, TaskExecutorOutcome};
 
@@ -224,7 +225,8 @@ where
     // A terminal task session is the durable local receipt for a completed
     // execution run. It survives worker restarts and prevents at-least-once
     // command delivery from invoking the model again.
-    if let Some(record) = harness.sessions().get(task_id).await?
+    if let Some(record) =
+        task_session_for_execution(&harness.sessions(), execution_run_id, task_id).await?
         && record.execution_run_id == Some(execution_run_id)
     {
         let replay = match record.status {
@@ -337,10 +339,14 @@ where
     let aname = assigned_agent_id.map(|id| agent_name(&manifest, id));
     let task_memory_namespace = task_memory_namespace(aname.as_deref(), &pslug);
     let active_session = TaskSessionRecord {
+        session_id: execution_run_id,
         task_id,
         memory_namespace: task_memory_namespace.as_deref(),
         execution_run_id,
         status: SessionStatus::Active,
+        title: Some(title),
+        error_code: None,
+        error_summary: None,
     };
     upsert_task_session(
         harness,
@@ -354,7 +360,7 @@ where
     .await?;
     update_task_checkpoint(
         harness,
-        task_id,
+        execution_run_id,
         ExecutionPhase::Preparing,
         task_worktree_snapshot(repo_dir.as_deref(), None),
     )
@@ -388,7 +394,7 @@ where
     });
 
     let restored_git_ctx = if repo_dir.is_some() {
-        restore_task_git_context(harness, task_id).await
+        restore_task_git_context(harness, execution_run_id, task_id).await
     } else {
         None
     };
@@ -474,16 +480,20 @@ where
 
                 update_task_checkpoint(
                     harness,
-                    task_id,
+                    execution_run_id,
                     ExecutionPhase::Finalizing,
                     task_worktree_snapshot(Some(repo_dir), None),
                 )
                 .await;
                 let failed_session = TaskSessionRecord {
+                    session_id: execution_run_id,
                     task_id,
                     memory_namespace: task_memory_namespace.as_deref(),
                     execution_run_id,
                     status: SessionStatus::Failed,
+                    title: Some(title),
+                    error_code: Some("worktree_setup_failed"),
+                    error_summary: Some(&error_msg),
                 };
                 upsert_task_session(
                     harness,
@@ -528,7 +538,7 @@ where
 
     update_task_checkpoint(
         harness,
-        task_id,
+        execution_run_id,
         ExecutionPhase::CallingModel,
         task_worktree_snapshot(repo_dir.as_deref(), git_ctx.as_ref()),
     )
@@ -589,10 +599,14 @@ where
         upsert_task_session(
             harness,
             &TaskSessionRecord {
+                session_id: execution_run_id,
                 task_id,
                 memory_namespace: task_memory_namespace.as_deref(),
                 execution_run_id,
                 status: SessionStatus::Waiting,
+                title: Some(title),
+                error_code: None,
+                error_summary: None,
             },
             routine_slug.as_ref().map(|slug| slug.as_str()),
             &pslug,
@@ -612,7 +626,7 @@ where
     if !outcome.success {
         update_task_checkpoint(
             harness,
-            task_id,
+            execution_run_id,
             ExecutionPhase::Finalizing,
             task_worktree_snapshot(repo_dir.as_deref(), git_ctx.as_ref()),
         )
@@ -632,10 +646,17 @@ where
             }
         }
         let failed_session = TaskSessionRecord {
+            session_id: execution_run_id,
             task_id,
             memory_namespace: task_memory_namespace.as_deref(),
             execution_run_id,
             status: SessionStatus::Failed,
+            title: Some(title),
+            error_code: Some(classify_failure(
+                outcome.error.as_deref().unwrap_or(""),
+                true,
+            )),
+            error_summary: outcome.error.as_deref(),
         };
         upsert_task_session(
             harness,
@@ -672,7 +693,7 @@ where
     if final_status != SessionStatus::Cancelled {
         update_task_checkpoint(
             harness,
-            task_id,
+            execution_run_id,
             ExecutionPhase::Finalizing,
             task_worktree_snapshot(repo_dir.as_deref(), git_ctx.as_ref()),
         )
@@ -732,10 +753,17 @@ where
     }
 
     let final_session = TaskSessionRecord {
+        session_id: execution_run_id,
         task_id,
         memory_namespace: task_memory_namespace.as_deref(),
         execution_run_id,
         status: final_status,
+        title: Some(title),
+        error_code: (final_status == SessionStatus::Failed)
+            .then(|| classify_failure(outcome.error.as_deref().unwrap_or(""), true)),
+        error_summary: (final_status == SessionStatus::Failed)
+            .then_some(outcome.error.as_deref())
+            .flatten(),
     };
     upsert_task_session(
         harness,
@@ -763,6 +791,25 @@ where
     ))
 }
 
+/// Resolve the session row to transition for an active execution run, falling
+/// back to the execution run id for new rows.
+async fn execution_session_id<P, SessionRt>(
+    harness: &Harness<P, SessionRt>,
+    execution_run_id: Uuid,
+    task_id: Uuid,
+) -> Uuid
+where
+    P: ProviderRuntime,
+    SessionRt: nenjo_sessions::SessionRuntime + 'static,
+{
+    task_session_for_execution(&harness.sessions(), execution_run_id, task_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|record| record.session_id)
+        .unwrap_or(execution_run_id)
+}
+
 /// Cancel all tasks belonging to an execution run.
 async fn handle_execution_cancel<P, SessionRt, S, W>(
     harness: &Harness<P, SessionRt>,
@@ -786,10 +833,11 @@ where
     for key in keys {
         if let Some((_, exec)) = harness.executions().remove(&key) {
             exec.cancel.cancel();
+            let session_id = execution_session_id(harness, execution_run_id, key).await;
             transition_task_session(
                 harness,
                 &ctx.worker_id,
-                key,
+                session_id,
                 Some(ExecutionPhase::Waiting),
                 SessionStatus::Cancelled,
             )
@@ -818,13 +866,14 @@ where
     let mut paused = 0u32;
     for entry in harness.executions().iter() {
         if entry.execution_run_id == Some(execution_run_id)
-            && let Some(ref pt) = entry.pause
+            && let Some(pt) = &entry.pause
         {
             pt.pause();
+            let session_id = execution_session_id(harness, execution_run_id, *entry.key()).await;
             transition_task_session(
                 harness,
                 &ctx.worker_id,
-                *entry.key(),
+                session_id,
                 Some(ExecutionPhase::Waiting),
                 SessionStatus::Paused,
             )
@@ -853,13 +902,14 @@ where
     let mut resumed = 0u32;
     for entry in harness.executions().iter() {
         if entry.execution_run_id == Some(execution_run_id)
-            && let Some(ref pt) = entry.pause
+            && let Some(pt) = &entry.pause
         {
             pt.resume();
+            let session_id = execution_session_id(harness, execution_run_id, *entry.key()).await;
             transition_task_session(
                 harness,
                 &ctx.worker_id,
-                *entry.key(),
+                session_id,
                 Some(ExecutionPhase::CallingModel),
                 SessionStatus::Active,
             )
@@ -933,12 +983,9 @@ where
         serde_json::from_str(&remote_checkpoint)
             .context("platform routine checkpoint is incompatible")?;
 
-    let session = harness
-        .sessions()
-        .list()
-        .await?
-        .into_iter()
-        .find(|record| record.execution_run_id == Some(execution_run_id));
+    let remote_task_id = remote_checkpoint.task_id;
+    let session =
+        task_session_for_execution(&harness.sessions(), execution_run_id, remote_task_id).await?;
     let checkpoint = if let Some(session) = &session {
         let local = harness
             .sessions()
@@ -959,12 +1006,22 @@ where
         bail!("continuation execution does not match the checkpoint");
     }
     let task_id = checkpoint.task_id;
-    if session
-        .as_ref()
-        .is_some_and(|session| session.session_id != task_id)
+    if let Some(session) = &session
+        && session.session_id != execution_run_id
+        && session.session_id != task_id
     {
         bail!("continuation task does not match the local session");
     }
+    if let Some(session) = &session
+        && let Some(session_task_id) = session.task_id
+        && session_task_id != task_id
+    {
+        bail!("continuation task does not match the local session");
+    }
+    let session_id = session
+        .as_ref()
+        .map(|session| session.session_id)
+        .unwrap_or(execution_run_id);
     let already_consumed = checkpoint
         .consumed_resolutions
         .get(&request_id)
@@ -1014,10 +1071,14 @@ where
         upsert_task_session(
             harness,
             &TaskSessionRecord {
+                session_id: execution_run_id,
                 task_id,
                 memory_namespace: None,
                 execution_run_id,
                 status: SessionStatus::Waiting,
+                title: Some(checkpoint.input.title.as_str()),
+                error_code: None,
+                error_summary: None,
             },
             Some(routine_slug.as_str()),
             &project_slug,
@@ -1070,7 +1131,7 @@ where
         .await
         .map_err(|error| anyhow!("failed to store consumed checkpoint: {error}"))?;
     // Mirror the same state locally after the authoritative platform commit.
-    nenjo_harness::task_session::update_task_routine_checkpoint(harness, task_id, &checkpoint)
+    nenjo_harness::task_session::update_task_routine_checkpoint(harness, session_id, &checkpoint)
         .await?;
     let input = checkpoint.input.clone();
     let request = TaskRequest {
@@ -1096,6 +1157,7 @@ where
         routine_slug,
         execution_run_id,
         task_id,
+        session_id,
         cancel: &cancellation,
         checkpoint: Some(checkpoint),
         resolutions: Vec::new(),
@@ -1111,7 +1173,7 @@ where
     transition_task_session(
         harness,
         &ctx.worker_id,
-        task_id,
+        session_id,
         Some(if outcome.waiting_for_human {
             ExecutionPhase::Waiting
         } else {
@@ -1202,6 +1264,7 @@ struct ResumableRoutineTaskExecution<
     routine_slug: Slug,
     execution_run_id: Uuid,
     task_id: Uuid,
+    session_id: Uuid,
     cancel: &'a CancellationToken,
     checkpoint: Option<nenjo::routines::human_materialization::RoutineCheckpoint>,
     resolutions: Vec<nenjo::routines::human_materialization::ResolvedHumanRequest>,
@@ -1263,6 +1326,7 @@ where
             routine_slug: routine,
             execution_run_id,
             task_id,
+            session_id: execution_run_id,
             cancel,
             checkpoint: None,
             resolutions: Vec::new(),
@@ -1431,6 +1495,7 @@ where
         routine_slug,
         execution_run_id,
         task_id,
+        session_id,
         cancel,
         checkpoint,
         resolutions,
@@ -1528,7 +1593,7 @@ where
             // a failed event send can be retried without rerunning agents.
             nenjo_harness::task_session::update_task_routine_checkpoint(
                 harness,
-                task_id,
+                session_id,
                 &checkpoint,
             )
             .await?;
@@ -1636,7 +1701,7 @@ where
             }
             nenjo_harness::task_session::update_task_routine_checkpoint(
                 harness,
-                task_id,
+                session_id,
                 &checkpoint,
             )
             .await?;

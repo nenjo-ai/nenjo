@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_AGENT_MAX_TURNS: usize = 100;
 pub const DEFAULT_MAX_ACTIVE_NESTED_RUNS: usize = 3;
 pub const DEFAULT_MAX_SUB_AGENTS_PER_SPAWN: usize = 3;
+/// Default cumulative budget for consecutive empty async waits.
+pub const DEFAULT_WAIT_BUDGET_SECONDS: u64 = 1800;
 
 /// Per-agent configuration that controls turn loop behavior.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +42,10 @@ pub struct AgentConfig {
     /// Maximum wait for a runnable descendant slot.
     #[serde(default = "default_nested_queue_timeout_secs")]
     pub nested_queue_timeout_secs: u64,
+    /// Cumulative budget for consecutive empty async waits before the
+    /// operation transitions to `budget_exhausted`. Reset by any update.
+    #[serde(default = "default_wait_budget_seconds")]
+    pub wait_budget_seconds: u64,
     /// Maximum child requests accepted by one `spawn_sub_agents` call.
     #[serde(default = "default_max_sub_agents_per_spawn")]
     pub max_sub_agents_per_spawn: usize,
@@ -55,6 +61,9 @@ pub struct AgentConfig {
 
 fn default_max_active_descendants() -> usize {
     6
+}
+fn default_wait_budget_seconds() -> u64 {
+    DEFAULT_WAIT_BUDGET_SECONDS
 }
 fn default_max_pending_nested_runs() -> usize {
     32
@@ -114,6 +123,7 @@ impl Default for AgentConfig {
             max_active_descendants: default_max_active_descendants(),
             max_pending_nested_runs: default_max_pending_nested_runs(),
             nested_queue_timeout_secs: default_nested_queue_timeout_secs(),
+            wait_budget_seconds: default_wait_budget_seconds(),
             max_sub_agents_per_spawn: default_max_sub_agents_per_spawn(),
             compaction_bytes_per_token: HashMap::new(),
         }

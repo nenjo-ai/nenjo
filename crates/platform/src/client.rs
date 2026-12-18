@@ -439,12 +439,47 @@ pub struct NotificationSessionListQuery {
     pub offset: Option<i64>,
 }
 
+/// Typed failure from a notification HTTP call.
+#[derive(Debug)]
+pub struct NotificationRequestError {
+    pub kind: NotificationRequestErrorKind,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationRequestErrorKind {
+    Timeout,
+    NotFound,
+    Status(u16),
+    Decode,
+    Transport,
+}
+
+impl std::fmt::Display for NotificationRequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "notification request failed ({:?}): {}",
+            self.kind, self.detail
+        )
+    }
+}
+
+impl std::error::Error for NotificationRequestError {}
+
 #[derive(Debug, Clone, serde::Serialize, Default)]
 /// Query parameters for listing persisted notifications.
 pub struct NotificationListQuery {
     /// Optional notification session id filter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<Uuid>,
+    /// Optional agent slug filter. Lists updates authored by the agent across
+    /// chat, task, and notification sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Optional source session filter for agent-authored updates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<Uuid>,
     /// Optional maximum number of messages to return.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<i64>,
@@ -1213,6 +1248,12 @@ impl PlatformManifestClient {
             if let Some(session_id) = query.session_id {
                 pairs.append_pair("session_id", &session_id.to_string());
             }
+            if let Some(agent) = query.agent.as_ref() {
+                pairs.append_pair("agent", agent);
+            }
+            if let Some(source_session_id) = query.source_session_id {
+                pairs.append_pair("source_session_id", &source_session_id.to_string());
+            }
             if let Some(limit) = query.limit {
                 pairs.append_pair("limit", &limit.to_string());
             }
@@ -1223,9 +1264,18 @@ impl PlatformManifestClient {
         let response = self
             .http
             .get(url)
+            .timeout(Duration::from_secs(10))
             .header("X-API-Key", &self.api_key)
             .send_with_platform_retry()
             .await
+            .map_err(|error| NotificationRequestError {
+                kind: if error.is_timeout() {
+                    NotificationRequestErrorKind::Timeout
+                } else {
+                    NotificationRequestErrorKind::Transport
+                },
+                detail: error.to_string(),
+            })
             .context("failed to list notifications")?;
 
         match response.status() {
@@ -1233,7 +1283,15 @@ impl PlatformManifestClient {
                 .json::<NotificationMessagePage>()
                 .await
                 .context("failed to decode notification list results"),
-            status => bail!("notification list failed with status {status}"),
+            status => Err(NotificationRequestError {
+                kind: if status == StatusCode::NOT_FOUND {
+                    NotificationRequestErrorKind::NotFound
+                } else {
+                    NotificationRequestErrorKind::Status(status.as_u16())
+                },
+                detail: format!("notification list failed with status {status}"),
+            }
+            .into()),
         }
     }
 
@@ -1259,9 +1317,18 @@ impl PlatformManifestClient {
         let response = self
             .http
             .get(url)
+            .timeout(Duration::from_secs(10))
             .header("X-API-Key", &self.api_key)
             .send_with_platform_retry()
             .await
+            .map_err(|error| NotificationRequestError {
+                kind: if error.is_timeout() {
+                    NotificationRequestErrorKind::Timeout
+                } else {
+                    NotificationRequestErrorKind::Transport
+                },
+                detail: error.to_string(),
+            })
             .context("failed to search notification recipients")?;
 
         match response.status() {
@@ -1269,7 +1336,15 @@ impl PlatformManifestClient {
                 .json::<serde_json::Value>()
                 .await
                 .context("failed to decode notification recipients"),
-            status => bail!("notification recipient search failed with status {status}"),
+            status => Err(NotificationRequestError {
+                kind: if status == StatusCode::NOT_FOUND {
+                    NotificationRequestErrorKind::NotFound
+                } else {
+                    NotificationRequestErrorKind::Status(status.as_u16())
+                },
+                detail: format!("notification recipient search failed with status {status}"),
+            }
+            .into()),
         }
     }
 

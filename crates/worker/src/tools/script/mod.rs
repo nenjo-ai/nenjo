@@ -108,14 +108,19 @@ impl ScriptTool {
              step. Every namespace method returns `{{ok, content, error}}`; `content` is the \
              tool output with JSON objects and arrays decoded to real values, and failed calls \
              add `tool` plus the tool's error message while keeping any partial `content`. \
-             `ctx.<namespace>.list()` returns the callable tools with their schemas; \
-             `ctx.log(...)` streams progress notes. Fan out with `Promise.all`, branch on \
-             results, and `return` a JSON-serializable summary object — the return value is the \
-             tool result. Dispatch surface: {dispatch_sections}. Scripts run for up to 2 minutes; \
-             longer scripts keep running in the background and return an operation id usable \
-             with the inspect/stop/wait tools. The script cannot access the filesystem, network, \
-             or environment; each dispatched call goes through the same permission checks as \
-             direct tool calls."
+             Namespace keys are the full dispatched tool names (for example \
+             `ctx.mcp.mcp_get_accounts`); `ctx.<namespace>.list()` returns callable tools with \
+             their schemas and `ctx.list()` enumerates both namespaces. Use \
+             `ctx.<namespace>.raw(toolName, args)` when you need the raw JSON string instead \
+             of the decoded envelope. `ctx.log(...)` streams \
+             progress notes. Fan out with `Promise.all`, branch on results, and `return` a \
+             JSON-serializable summary object — the return value is the tool result. Dispatch \
+             surface: {dispatch_sections}. Scripts default to a 30s wall-clock budget (maximum \
+             120s, 512 KiB source); a script still running after 2s is promoted to a background \
+             operation and returns an operation id usable with inspect/stop/wait. Return values \
+             are capped at 1 MiB; an oversized return comes back as a truncation summary with \
+             per-key byte sizes. The script cannot access the filesystem, network, or environment; \
+             each dispatched call goes through the same permission checks as direct tool calls."
         );
         Self {
             mcp_tools,
@@ -565,20 +570,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_return_value_is_rejected() {
+    async fn raw_namespace_dispatch_returns_the_undecoded_string() {
+        let tool = script_tool(vec![FakeTool::echo("mcp_test__echo")], vec![]);
+        let result = run_script(
+            &tool,
+            "return await ctx.mcp.raw('mcp_test__echo', { value: 42 });",
+        )
+        .await;
+        assert!(result.success, "unexpected error: {:?}", result.error);
+        let value = envelope_of(&result);
+        assert!(value["result"].as_str().unwrap().contains("42"));
+    }
+
+    #[tokio::test]
+    async fn oversized_return_value_is_truncated_with_key_sizes() {
         let mut tool = script_tool(vec![FakeTool::echo("mcp_test__echo")], vec![]);
         tool.limits.max_output_bytes = 1_000;
-        let result = run_script(&tool, "return { blob: 'x'.repeat(100_000) };").await;
+        let result = run_script(&tool, "return { blob: 'x'.repeat(100_000), small: 'ok' };").await;
+        assert!(result.success, "unexpected error: {:?}", result.error);
+        let value = envelope_of(&result);
+        let truncated = &value["result"];
+        assert_eq!(truncated["truncated"], json!(true));
+        assert!(truncated["original_bytes"].as_u64().unwrap() > 1_000);
+        assert_eq!(truncated["cap_bytes"], json!(1_000));
+        let keys = truncated["top_level_keys"].as_array().unwrap();
+        assert!(keys.iter().any(|key| key["key"] == json!("blob")));
+        assert!(keys.iter().any(|key| key["key"] == json!("small")));
+        assert!(truncated["hint"].as_str().unwrap().contains("script calls"));
+    }
+
+    #[tokio::test]
+    async fn unknown_namespace_method_reports_the_full_tool_name() {
+        let tool = script_tool(vec![FakeTool::echo("mcp_test__get_issue")], vec![]);
+        let result = run_script(&tool, "return await ctx.mcp.get_issue({});").await;
         assert!(!result.success);
-        assert!(
-            result
-                .error
-                .as_deref()
-                .expect("error set")
-                .contains("exceeds output cap"),
-            "unexpected error: {:?}",
-            result.error
+        let error = result.error.expect("error");
+        assert!(error.contains("ctx.mcp.get_issue"), "{error}");
+        assert!(error.contains("ctx.mcp.mcp_test__get_issue"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn ctx_list_enumerates_namespaces_and_harness_keys() {
+        let tool = ScriptTool::new(
+            vec![FakeTool::echo("mcp_test__get_issue")],
+            vec![FakeTool::echo("runtime_test__read_file")],
+            Some(ScriptHarnessContext {
+                session_id: Some(uuid::Uuid::nil()),
+                project_slug: Some("acme".to_string()),
+            }),
         );
+        let result = run_script(&tool, "return ctx.list();").await;
+        assert!(result.success, "unexpected error: {:?}", result.error);
+        let value = envelope_of(&result);
+        assert_eq!(
+            value["result"]["namespaces"]["mcp"],
+            json!(["mcp_test__get_issue"])
+        );
+        assert_eq!(
+            value["result"]["namespaces"]["runtime"],
+            json!(["runtime_test__read_file"])
+        );
+        let harness_keys = value["result"]["harnessKeys"].as_array().unwrap();
+        assert_eq!(harness_keys.len(), 2);
+        assert!(harness_keys.iter().any(|key| key == "sessionId"));
+        assert!(harness_keys.iter().any(|key| key == "project"));
     }
 
     #[tokio::test]

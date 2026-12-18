@@ -34,6 +34,9 @@ use crate::tools::platform_payload::PlatformPayloadEncoder;
 type WorkerMaterializer = PlatformArtifactMaterializer<PlatformPayloadEncoder>;
 type WorkerAnalyzer = ProviderArtifactAnalyzer<Arc<ModelProviderRegistry>>;
 
+/// Aggregate inline cap for typed artifact inputs in one model request.
+const MAX_AGGREGATE_INLINE_INPUT_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Worker-scoped preparer using authenticated platform materialization and
 /// the canonical assignment/transport routers.
 pub struct WorkerArtifactInputPreparer {
@@ -134,6 +137,20 @@ where
         );
         let primary = PrimaryArtifactModel::from(model);
         let current_turn_inputs = collect_current_turn_artifact_inputs(messages);
+        let artifact_reads_available = ManifestAccessPolicy::new(agent.platform_scopes.clone())
+            .can_read_resource(ScopeResource::Artifacts);
+        // UTF-8 text artifacts can move to bounded reads, so only non-routable
+        // inputs reserve space against the inline budget before PDF preparation.
+        let reserved_non_pdf_bytes = inputs
+            .iter()
+            .filter(|input| input.artifact().media_type().essence_str() != "application/pdf")
+            .filter(|input| {
+                !(artifact_reads_available && input.artifact().media_type().is_utf8_text())
+            })
+            .map(|input| input.artifact().size().bytes())
+            .sum::<u64>();
+        let pdf_inline_budget =
+            MAX_AGGREGATE_INLINE_INPUT_BYTES.saturating_sub(reserved_non_pdf_bytes);
         let mut pdfs = self
             .prepare_local_pdfs(
                 inputs,
@@ -141,13 +158,69 @@ where
                 &assignments,
                 ResourceRef::agent(None, Some(agent.slug.as_str())),
                 &current_turn_inputs,
+                pdf_inline_budget,
             )
             .await?;
         let mut routable_inputs = std::mem::take(&mut pdfs.remaining_inputs);
         let mut historical_omissions = Vec::new();
         let mut tool_backed_text_inputs = Vec::new();
-        let artifact_reads_available = ManifestAccessPolicy::new(agent.platform_scopes.clone())
-            .can_read_resource(ScopeResource::Artifacts);
+        let mut aggregate_inline_bytes = routable_inputs
+            .iter()
+            .map(|input| input.artifact().size().bytes())
+            .sum::<u64>()
+            + pdfs
+                .prepared_artifacts
+                .iter()
+                .map(|artifact| artifact.bytes().len() as u64)
+                .sum::<u64>();
+        if aggregate_inline_bytes > MAX_AGGREGATE_INLINE_INPUT_BYTES {
+            let mut index = 0;
+            while aggregate_inline_bytes > MAX_AGGREGATE_INLINE_INPUT_BYTES
+                && index < routable_inputs.len()
+            {
+                if artifact_reads_available
+                    && routable_inputs[index]
+                        .artifact()
+                        .media_type()
+                        .is_utf8_text()
+                {
+                    let input = routable_inputs.remove(index);
+                    let size = input.artifact().size().bytes();
+                    aggregate_inline_bytes = aggregate_inline_bytes.saturating_sub(size);
+                    warn!(
+                        artifact = %input.artifact().id(),
+                        size_bytes = size,
+                        aggregate_limit_bytes = MAX_AGGREGATE_INLINE_INPUT_BYTES,
+                        "Routing a UTF-8 artifact through bounded reads to satisfy the aggregate typed-input cap"
+                    );
+                    tool_backed_text_inputs.push(ToolBackedTextInput {
+                        input,
+                        max_inline_bytes: MAX_AGGREGATE_INLINE_INPUT_BYTES,
+                    });
+                } else {
+                    index += 1;
+                }
+            }
+            if aggregate_inline_bytes > MAX_AGGREGATE_INLINE_INPUT_BYTES {
+                let largest = routable_inputs
+                    .iter()
+                    .max_by_key(|input| input.artifact().size().bytes());
+                let (artifact, size) = match largest {
+                    Some(input) => (
+                        input.artifact().id().to_string(),
+                        input.artifact().size().bytes(),
+                    ),
+                    None => ("<none>".to_string(), 0),
+                };
+                anyhow::bail!(
+                    "typed artifact inputs still total {} bytes after routing UTF-8 artifacts, exceeding the {} byte aggregate inline cap; largest remaining artifact {} ({} bytes). Use bounded artifact reads (view='text', start_line/line_count) or assign an analyzer capability.",
+                    aggregate_inline_bytes,
+                    MAX_AGGREGATE_INLINE_INPUT_BYTES,
+                    artifact,
+                    size
+                );
+            }
+        }
         let route = loop {
             match ArtifactInputRoute::resolve(
                 &primary,
@@ -307,6 +380,7 @@ where
         assignments: &ModelAssignmentResolver,
         resource: ResourceRef<'_>,
         current_turn_inputs: &[ArtifactInput],
+        inline_budget: u64,
     ) -> anyhow::Result<LocalPdfPreparation> {
         let mut preparation = LocalPdfPreparation::default();
 
@@ -369,11 +443,23 @@ where
                 ));
             }
 
-            let page_artifacts = derivatives
+            let rendered_bytes = derivatives
                 .rendered_pages
                 .iter()
-                .map(|page| rendered_page_artifact(input.artifact(), page, &self.pdf_config))
-                .collect::<Result<Vec<_>, _>>()?;
+                .map(|page| page.png.len() as u64)
+                .sum::<u64>();
+            let page_artifacts = if rendered_bytes > inline_budget {
+                context.push_str(&format!(
+                    "\n[Rendered PDF pages omitted: {rendered_bytes} bytes exceeds the remaining inline budget of {inline_budget} bytes; use read_pdf_pages to inspect pages in chunks.]"
+                ));
+                Vec::new()
+            } else {
+                derivatives
+                    .rendered_pages
+                    .iter()
+                    .map(|page| rendered_page_artifact(input.artifact(), page, &self.pdf_config))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
             if primary_accepts_page_images(primary, self.providers.as_ref(), &page_artifacts) {
                 let mut image_inputs = Vec::with_capacity(page_artifacts.len());
                 for (reference, bytes, page_number) in page_artifacts {
@@ -673,6 +759,29 @@ mod tests {
         }
     }
 
+    struct MultiMaterializer {
+        artifacts: Vec<(ArtifactRef, Arc<[u8]>)>,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl ArtifactMaterializer for MultiMaterializer {
+        async fn materialize(
+            &self,
+            _org_id: Uuid,
+            artifact: &ArtifactRef,
+        ) -> Result<MaterializedArtifact, ArtifactMaterializationError> {
+            let bytes = self
+                .artifacts
+                .iter()
+                .find(|(reference, _)| reference == artifact)
+                .map(|(_, bytes)| Arc::clone(bytes))
+                .expect("materialized artifact is registered");
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            MaterializedArtifact::new_verified(artifact.clone(), bytes)
+        }
+    }
+
     fn model() -> ModelManifest {
         ModelManifest {
             name: "vision".into(),
@@ -937,6 +1046,56 @@ mod tests {
                         .contains("Do not describe these artifacts as inaccessible")
             })
         }));
+    }
+
+    #[tokio::test]
+    async fn aggregate_typed_input_cap_rejects_oversized_non_utf8_batch() {
+        let bytes: Arc<[u8]> = Arc::from(vec![0u8; 9 * 1024 * 1024]);
+        let reference = ArtifactRef::new(
+            ArtifactId::parse(Uuid::new_v4()).unwrap(),
+            Sha256Digest::parse(&format!("sha256:{:x}", Sha256::digest(&bytes))).unwrap(),
+            MediaType::parse("application/octet-stream").unwrap(),
+            ArtifactSize::new(bytes.len() as u64),
+        );
+        let materializer = Arc::new(TestMaterializer {
+            reference: reference.clone(),
+            bytes,
+            calls: AtomicUsize::new(0),
+        });
+        let messages = vec![ConversationMessage::chat(
+            ChatMessage::user("Inspect this blob").with_artifacts(vec![ArtifactInput::new(
+                reference.clone(),
+                ArtifactInputSource::UserAttachment,
+            )]),
+        )];
+        let manifests = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ModelProviderRegistry::new(Default::default()));
+        let preparer = ArtifactInputPreparerCore::new(
+            Uuid::new_v4(),
+            materializer.clone(),
+            manifests.path().to_path_buf(),
+            registry,
+            TestAnalyzer {
+                calls: Arc::new(AtomicUsize::new(0)),
+                usage: TokenUsage::default(),
+            },
+            PdfConfig::default(),
+        );
+        let mut text_model = model();
+        text_model.model_provider = "vllm".into();
+        text_model.model = "nemotron-3-super".into();
+        text_model.input_modalities = vec![ModelModality::Text];
+        let mut artifact_reader = agent();
+        artifact_reader.platform_scopes = vec!["artifacts:read".into()];
+
+        let error = preparer
+            .prepare(&messages, &artifact_reader, &text_model)
+            .await
+            .expect_err("aggregate cap should reject the batch");
+        let text = format!("{error:#}");
+        assert!(text.contains("aggregate inline cap"), "{text}");
+        assert!(text.contains(&reference.id().to_string()), "{text}");
+        assert_eq!(materializer.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -1216,6 +1375,75 @@ mod tests {
         assert!(context.contains("Locally extracted evidence page 1"));
         assert!(context.contains("Locally extracted evidence page 3"));
         assert_eq!(materializer.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn pdf_render_bytes_count_against_the_aggregate_inline_budget() {
+        if !crate::media::pdf::pdfium_available() {
+            eprintln!("skipping: Pdfium is not installed; set NENJO_PDFIUM_LIBRARY");
+            return;
+        }
+        let pdf_bytes = test_pdf(1, Some("Single page render"));
+        let pdf_reference = pdf_reference(&pdf_bytes);
+        let text_bytes: Arc<[u8]> = Arc::from(vec![b'a'; 8 * 1024 * 1024 - 512]);
+        let text_reference = ArtifactRef::new(
+            ArtifactId::parse(Uuid::new_v4()).unwrap(),
+            Sha256Digest::parse(&format!("sha256:{:x}", Sha256::digest(&text_bytes))).unwrap(),
+            MediaType::parse("text/plain").unwrap(),
+            ArtifactSize::new(text_bytes.len() as u64),
+        );
+        let materializer = Arc::new(MultiMaterializer {
+            artifacts: vec![
+                (pdf_reference.clone(), pdf_bytes),
+                (text_reference.clone(), text_bytes),
+            ],
+            calls: AtomicUsize::new(0),
+        });
+        let messages = vec![ConversationMessage::chat(
+            ChatMessage::user("Inspect both").with_artifacts(vec![
+                ArtifactInput::new(pdf_reference, ArtifactInputSource::UserAttachment),
+                ArtifactInput::new(text_reference, ArtifactInputSource::UserAttachment),
+            ]),
+        )];
+        let manifests = tempfile::tempdir().unwrap();
+        let registry = Arc::new(ModelProviderRegistry::new(Default::default()));
+        let preparer = ArtifactInputPreparerCore::new(
+            Uuid::new_v4(),
+            materializer.clone(),
+            manifests.path().to_path_buf(),
+            registry,
+            TestAnalyzer {
+                calls: Arc::new(AtomicUsize::new(0)),
+                usage: TokenUsage::default(),
+            },
+            compact_pdf_config(),
+        );
+        let mut reader = agent();
+        reader.platform_scopes = vec!["artifacts:read".into()];
+
+        let prepared = preparer
+            .prepare(&messages, &reader, &model())
+            .await
+            .unwrap();
+
+        let context = prepared
+            .request_messages
+            .iter()
+            .filter_map(ConversationMessage::as_chat)
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !context.contains("Rendered PDF pages omitted"),
+            "routable UTF-8 text must not reserve PDF render budget: {context}"
+        );
+        let inline_bytes = prepared
+            .request_messages
+            .iter()
+            .flat_map(ConversationMessage::artifact_references)
+            .map(|artifact| artifact.size().bytes())
+            .sum::<u64>();
+        assert!(inline_bytes <= MAX_AGGREGATE_INLINE_INPUT_BYTES);
     }
 
     #[tokio::test]

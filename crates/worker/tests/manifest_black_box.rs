@@ -395,8 +395,9 @@ struct RecordingMcpRuntime {
 
 #[async_trait]
 impl McpRuntime for RecordingMcpRuntime {
-    async fn reconcile_mcp(&self, servers: &[McpServerManifest]) {
+    async fn reconcile_mcp(&self, servers: &[McpServerManifest]) -> anyhow::Result<()> {
         self.reconciles.lock().unwrap().push(servers.len());
+        Ok(())
     }
 }
 

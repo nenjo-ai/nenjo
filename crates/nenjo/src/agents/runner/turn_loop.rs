@@ -97,6 +97,7 @@ fn emit_provider_tool_start(
         TurnEvent::ToolCallStart {
             batch_id,
             parent_tool_name: None,
+            parent_operation_id: None,
             calls: vec![ToolCall {
                 tool_call_id: Some(trace.id.clone()),
                 tool_name: trace.name.clone(),
@@ -119,6 +120,7 @@ fn emit_provider_tool_end(
         TurnEvent::ToolCallEnd {
             batch_id,
             parent_tool_name: None,
+            parent_operation_id: None,
             tool_call_id: Some(trace.id.clone()),
             tool_name: trace.name.clone(),
             tool_args: trace.input.to_string(),
@@ -1230,6 +1232,7 @@ where
                         TurnEvent::ToolCallStart {
                             batch_id: tool_batch_id.clone(),
                             parent_tool_name: None,
+                            parent_operation_id: None,
                             calls: response
                                 .tool_calls
                                 .iter()
@@ -1313,6 +1316,7 @@ where
                             TurnEvent::ToolCallEnd {
                                 batch_id: tool_batch_id.clone(),
                                 parent_tool_name: None,
+                                parent_operation_id: None,
                                 tool_call_id: Some(tool_call.id.clone()),
                                 tool_name: tool_call.name.clone(),
                                 tool_args: tool_call.arguments.clone(),

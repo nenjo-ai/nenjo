@@ -29,6 +29,8 @@ pub enum TracePhase {
     SubAgentTranscript,
     AsyncOperationEvent,
     AsyncOperationTranscript,
+    /// Also accepts the pre-compaction-event phase name used by older trace files.
+    #[serde(alias = "message_compacted")]
     CompactionApplied,
     ContextUsage,
     Paused,
@@ -53,6 +55,8 @@ pub struct TraceEvent {
     pub tool_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_operation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ability_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,4 +108,23 @@ pub trait TraceStore: Send + Sync {
 
     /// Query trace events by session, agent, tool, phase, success, or limit.
     async fn query(&self, query: TraceQuery) -> Result<Vec<TraceEvent>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TraceEvent, TracePhase};
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn legacy_message_compacted_trace_phase_deserializes() {
+        let event: TraceEvent = serde_json::from_value(json!({
+            "session_id": Uuid::new_v4(),
+            "recorded_at": "2026-12-01T00:00:00Z",
+            "phase": "message_compacted",
+            "metadata": {}
+        }))
+        .expect("legacy message_compacted trace rows must remain readable");
+        assert_eq!(event.phase, TracePhase::CompactionApplied);
+    }
 }

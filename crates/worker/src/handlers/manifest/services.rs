@@ -386,7 +386,10 @@ where
 #[async_trait]
 pub trait McpRuntime: Send + Sync {
     /// Reconcile active MCP servers after manifest changes.
-    async fn reconcile_mcp(&self, servers: &[nenjo::manifest::McpServerManifest]);
+    async fn reconcile_mcp(
+        &self,
+        servers: &[nenjo::manifest::McpServerManifest],
+    ) -> anyhow::Result<()>;
 }
 
 /// No-op MCP runtime used when MCP reconciliation is not configured.
@@ -394,7 +397,12 @@ pub struct NoopMcpRuntime;
 
 #[async_trait]
 impl McpRuntime for NoopMcpRuntime {
-    async fn reconcile_mcp(&self, _servers: &[nenjo::manifest::McpServerManifest]) {}
+    async fn reconcile_mcp(
+        &self,
+        _servers: &[nenjo::manifest::McpServerManifest],
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -402,7 +410,10 @@ impl<T> McpRuntime for Arc<T>
 where
     T: McpRuntime + ?Sized,
 {
-    async fn reconcile_mcp(&self, servers: &[nenjo::manifest::McpServerManifest]) {
-        (**self).reconcile_mcp(servers).await;
+    async fn reconcile_mcp(
+        &self,
+        servers: &[nenjo::manifest::McpServerManifest],
+    ) -> anyhow::Result<()> {
+        (**self).reconcile_mcp(servers).await
     }
 }

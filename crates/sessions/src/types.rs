@@ -71,6 +71,8 @@ impl SessionSummary {
     pub const FIRST_USER_PROMPT_MAX_CHARS: usize = 200;
     /// Maximum stored length for `title`.
     pub const TITLE_MAX_CHARS: usize = 120;
+    /// Maximum stored length for `last_error_summary`.
+    pub const ERROR_SUMMARY_MAX_CHARS: usize = 500;
 
     /// Truncate text to a bounded character count on a char boundary.
     pub fn bounded(text: &str, max_chars: usize) -> String {
@@ -124,6 +126,11 @@ pub enum TranscriptState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionTranscriptEventPayload {
+    /// First durable event for a session. Guarantees a zero-event shell never
+    /// exists and gives the session a title before any model turn runs.
+    SessionStarted {
+        title: Option<String>,
+    },
     ConversationMessage {
         message: nenjo_models::ConversationMessage,
     },
@@ -142,22 +149,34 @@ pub enum SessionTranscriptEventPayload {
     },
     ToolCalls {
         parent_tool_name: Option<String>,
+        parent_operation_id: Option<String>,
         tool_names: Vec<String>,
         text_preview: Option<String>,
     },
     ToolResult {
         parent_tool_name: Option<String>,
+        parent_operation_id: Option<String>,
         tool_name: String,
         success: bool,
         output_preview: Option<String>,
         error_preview: Option<String>,
     },
     AbilityStarted {
+        /// Tool call id that identifies this ability operation.
+        ///
+        /// Absent in transcripts persisted before operation ids were added.
+        #[serde(default)]
+        operation_id: String,
+        /// Enclosing ability operation for nested abilities.
+        parent_operation_id: Option<String>,
         ability_tool_name: String,
         ability_name: String,
         task_input: String,
     },
     AbilityCompleted {
+        #[serde(default)]
+        operation_id: String,
+        parent_operation_id: Option<String>,
         ability_tool_name: String,
         ability_name: String,
         success: bool,
@@ -181,6 +200,11 @@ pub enum SessionTranscriptEventPayload {
     },
     TurnInterrupted {
         reason: String,
+    },
+    /// Terminal session failure with a machine-readable reason.
+    SessionFailed {
+        code: String,
+        summary: String,
     },
     /// A compaction level rewrote the conversation. Replay replaces the
     /// accumulated history with `messages`; the event exists so persisted
@@ -247,4 +271,65 @@ pub struct WorktreeSnapshot {
     pub branch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_branch: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionTranscriptEvent;
+    use super::SessionTranscriptEventPayload;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    #[test]
+    fn legacy_ability_transcript_events_deserialize_without_operation_id() {
+        let session_id = Uuid::new_v4();
+        let started: SessionTranscriptEvent = serde_json::from_value(json!({
+            "session_id": session_id,
+            "seq": 1,
+            "recorded_at": "2026-12-01T00:00:00Z",
+            "type": "ability_started",
+            "ability_tool_name": "use_ability",
+            "ability_name": "research",
+            "task_input": "find the source"
+        }))
+        .expect("pre-operation-id ability_started must remain readable");
+        match started.payload {
+            SessionTranscriptEventPayload::AbilityStarted {
+                operation_id,
+                parent_operation_id,
+                ability_name,
+                ..
+            } => {
+                assert!(operation_id.is_empty());
+                assert!(parent_operation_id.is_none());
+                assert_eq!(ability_name, "research");
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        let completed: SessionTranscriptEvent = serde_json::from_value(json!({
+            "session_id": session_id,
+            "seq": 2,
+            "recorded_at": "2026-12-01T00:00:01Z",
+            "type": "ability_completed",
+            "ability_tool_name": "use_ability",
+            "ability_name": "research",
+            "success": true,
+            "final_output": "found"
+        }))
+        .expect("pre-operation-id ability_completed must remain readable");
+        match completed.payload {
+            SessionTranscriptEventPayload::AbilityCompleted {
+                operation_id,
+                parent_operation_id,
+                ability_name,
+                ..
+            } => {
+                assert!(operation_id.is_empty());
+                assert!(parent_operation_id.is_none());
+                assert_eq!(ability_name, "research");
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
 }

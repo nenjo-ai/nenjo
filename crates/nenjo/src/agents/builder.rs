@@ -378,6 +378,7 @@ impl<P: ProviderRuntime> AgentBuilder<P> {
             execution_cancel.clone(),
             self.agent_config.max_active_nested_runs,
             self.agent_config.max_pending_nested_runs,
+            self.agent_config.wait_budget_seconds,
         );
         let instance = AgentInstance {
             manifest: agent,

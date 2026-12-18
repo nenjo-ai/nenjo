@@ -149,12 +149,16 @@ pub enum TurnEvent<Delta = String> {
     ToolCallStart {
         batch_id: String,
         parent_tool_name: Option<String>,
+        /// Enclosing ability/delegation operation id, when nested.
+        parent_operation_id: Option<String>,
         calls: Vec<ToolCall>,
     },
     /// A tool call completed with a result.
     ToolCallEnd {
         batch_id: String,
         parent_tool_name: Option<String>,
+        /// Enclosing ability/delegation operation id, when nested.
+        parent_operation_id: Option<String>,
         tool_call_id: Option<String>,
         tool_name: String,
         tool_args: String,
@@ -354,15 +358,18 @@ impl<Delta> TurnEvent<Delta> {
             Self::ToolCallStart {
                 batch_id,
                 parent_tool_name,
+                parent_operation_id,
                 calls,
             } => TurnEvent::ToolCallStart {
                 batch_id,
                 parent_tool_name,
+                parent_operation_id,
                 calls,
             },
             Self::ToolCallEnd {
                 batch_id,
                 parent_tool_name,
+                parent_operation_id,
                 tool_call_id,
                 tool_name,
                 tool_args,
@@ -371,6 +378,7 @@ impl<Delta> TurnEvent<Delta> {
             } => TurnEvent::ToolCallEnd {
                 batch_id,
                 parent_tool_name,
+                parent_operation_id,
                 tool_call_id,
                 tool_name,
                 tool_args,

@@ -382,7 +382,7 @@ mod tests {
         write_script(
             root.path(),
             "demo.js",
-            "return { keys: Object.keys(ctx.runtime), spawnType: typeof ctx.runtime.spawn_sub_agents, readType: typeof ctx.runtime.runtime_test__read_file };",
+            "return { keys: Object.keys(ctx.runtime), hasSpawn: ctx.runtime.list().some(t => t.name === 'spawn_sub_agents'), readType: typeof ctx.runtime.runtime_test__read_file };",
         );
         let manifest = manifest_with("demo.js", root.path());
         let tool = PackageScriptTool::from_manifest(
@@ -401,10 +401,10 @@ mod tests {
             serde_json::from_str(&result.output.text_content()).unwrap();
         assert_eq!(
             envelope["result"]["keys"],
-            json!(["runtime_test__read_file", "list"]),
+            json!(["runtime_test__read_file", "list", "raw"]),
             "harness tool must not appear in ctx.runtime"
         );
-        assert_eq!(envelope["result"]["spawnType"], json!("undefined"));
+        assert_eq!(envelope["result"]["hasSpawn"], json!(false));
         assert_eq!(envelope["result"]["readType"], json!("function"));
     }
 

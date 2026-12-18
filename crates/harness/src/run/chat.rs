@@ -30,6 +30,7 @@ use crate::request::ChatRequest;
 use crate::session::{
     TurnEventContext, replay_transcript_history, session_runtime_events_from_turn_event,
 };
+use crate::task_session::{session_cancelled_events, session_failed_events};
 use crate::{Harness, ProviderRuntime};
 
 pub(crate) async fn chat<P, SessionRt, D>(
@@ -751,25 +752,17 @@ where
                         .get(&session_id)
                         .is_some_and(|entry| entry.registry_token == registry_token);
                     if is_current_execution {
-                        harness.sessions().record_events(
-                            lease.clone(),
-                            vec![
-                                SessionRuntimeEvent::Transition(SessionTransition {
-                                    session_id,
-                                    worker_id: worker_id.clone(),
-                                    phase: Some(ExecutionPhase::Finalizing),
-                                    status: SessionStatus::Cancelled,
-                                }),
-                                chat_session_upsert_runtime_event(ChatSessionRecord {
-                                    session_id,
-                                    project: project.clone(),
-                                    agent: prepared_agent_for_record.clone(),
-                                    project_slug: project_slug.clone(),
-                                    agent_name: agent_name.clone(),
-                                    status: SessionStatus::Cancelled,
-                                }),
-                            ],
-                        );
+                        let mut events =
+                            session_cancelled_events(session_id, "cancelled by user");
+                        events.push(chat_session_upsert_runtime_event(ChatSessionRecord {
+                            session_id,
+                            project: project.clone(),
+                            agent: prepared_agent_for_record.clone(),
+                            project_slug: project_slug.clone(),
+                            agent_name: agent_name.clone(),
+                            status: SessionStatus::Cancelled,
+                        }));
+                        harness.sessions().record_events(lease.clone(), events);
                     }
                     cancellation_requested = true;
                 }
@@ -803,16 +796,23 @@ where
         let output = match handle.output().await {
             Ok(output) => output,
             Err(error) => {
-                record_session_transition(
+                let failure_code = crate::task_session::failure_code(
                     &harness.sessions(),
-                    lease.clone(),
-                    SessionTransition {
-                        session_id,
-                        worker_id: worker_id.clone(),
-                        phase: Some(ExecutionPhase::Finalizing),
-                        status: SessionStatus::Failed,
-                    },
-                );
+                    session_id,
+                    &error.to_string(),
+                )
+                .await;
+                let mut events =
+                    session_failed_events(session_id, failure_code, &error.to_string());
+                events.push(chat_session_upsert_runtime_event(ChatSessionRecord {
+                    session_id,
+                    project: project.clone(),
+                    agent: prepared_agent_for_record.clone(),
+                    project_slug: project_slug.clone(),
+                    agent_name: agent_name.clone(),
+                    status: SessionStatus::Failed,
+                }));
+                harness.sessions().record_events(lease.clone(), events);
                 if let Err(flush_error) = harness.sessions().flush_events(lease.clone()).await {
                     warn!(error = %flush_error, session = %session_id, "Failed to flush failed chat session events");
                 }
@@ -962,16 +962,6 @@ fn session_upsert_from_chat(upsert: ChatSessionUpsert) -> SessionUpsert {
         },
         metadata: upsert.metadata,
     }
-}
-
-fn record_session_transition<SessionRt>(
-    sessions: &crate::HarnessSessions<SessionRt>,
-    lease: SessionLeaseGrant,
-    transition: SessionTransition,
-) where
-    SessionRt: nenjo_sessions::SessionRuntime + 'static,
-{
-    sessions.record_events(lease, vec![SessionRuntimeEvent::Transition(transition)]);
 }
 
 async fn restore_domain_session<P, SessionRt>(

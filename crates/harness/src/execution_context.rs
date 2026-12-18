@@ -69,6 +69,7 @@ pub(crate) fn summarize_turn_event(event: &nenjo::TurnEvent) -> String {
             batch_id,
             parent_tool_name,
             calls,
+            ..
         } => format!(
             "tool_call_start(batch={batch_id}, parent={}, tools=[{}], count={})",
             parent_tool_name.as_deref().unwrap_or("-"),

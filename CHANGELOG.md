@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Existing session transcripts, trace rows, and stream frames remain readable across the operation-id and task-session identity changes: legacy ability events without `operation_id`, legacy `message_compacted` trace phases, and legacy `MessageCompacted` stream frames are accepted, and task execution lookup falls back to historical `task_id`-keyed sessions.
+- PDF page renders now count against the aggregate typed-input budget; renders that exceed the remaining budget are omitted with a `read_pdf_pages` notice.
+- `shell` timeout is configurable via `shell.timeout_secs` (default 60, maximum 3600). Timeout results include `stdout`, `stderr`, `partial`, `timeout_secs`, and a hint.
+- `session_list` reports `truncated` and `limit`, and each row carries `task_id` and `execution_run_id`.
+- `session_list` rejects malformed `after`/`before` timestamps instead of silently dropping the filter.
+- `write` accepts `append=true`; shell redirection remains blocked.
+- `read_artifact` accepts `raw=true` for full UTF-8 text with newlines preserved.
+- Script `ctx.<namespace>.raw(name, args)` returns the raw JSON string; decoded namespace methods remain the default. Oversized returns remain `success: true` with a `truncated: true` result envelope.
+- `watch_execution_run` returns `result_type: "already_terminal"` with `terminal_reason` and the final progress snapshot instead of an error.
+- Async waits report `requested_seconds`, `cap_seconds`, and per-operation `wait_budget_exhausted` with a terminal reason.
+- Notification sends expose `notification_id`, `scope`, `recipient`, and `delivery`; delivery transitions are persisted. Agent-scoped notification history is available via `list_notifications(agent=...)`.
+- External MCP connector resolution failures now fail reconciliation loudly instead of silently skipping the server.
+
 ## [0.46.0](https://github.com/nenjo-ai/nenjo/compare/v0.45.0...v0.46.0) - 2026-12-13
 
 ### Added

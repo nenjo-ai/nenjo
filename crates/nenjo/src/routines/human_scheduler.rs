@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, bail};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::Slug;
@@ -191,6 +192,25 @@ impl<'a> HumanReviewScheduler<'a> {
         for handoff in handoffs {
             if handoff.source_step != *step_slug {
                 bail!("handoff source does not match completed step");
+            }
+            let digest = handoff_digest(&handoff);
+            let duplicate = self
+                .checkpoint
+                .handoffs
+                .get(&handoff.target_step)
+                .is_some_and(|existing| {
+                    existing
+                        .iter()
+                        .any(|existing| handoff_digest(existing) == digest)
+                });
+            if duplicate {
+                tracing::warn!(
+                    routine_run_id = %self.checkpoint.execution_run_id,
+                    target_step = %handoff.target_step,
+                    handoff_digest = %digest,
+                    "Skipping duplicate route handoff for the same routine run and target"
+                );
+                continue;
             }
             self.checkpoint
                 .handoffs
@@ -660,6 +680,12 @@ fn remove_value<T: PartialEq>(values: &mut Vec<T>, target: &T) {
     values.retain(|value| value != target);
 }
 
+/// Stable digest of a route handoff payload for cross-call duplicate detection.
+fn handoff_digest(handoff: &RoutineHandoff) -> String {
+    let encoded = serde_json::to_vec(&handoff.handoff).unwrap_or_default();
+    format!("{:x}", Sha256::digest(encoded))
+}
+
 fn push_unique<T: PartialEq>(values: &mut Vec<T>, value: T) {
     if !values.contains(&value) {
         values.push(value);
@@ -783,6 +809,47 @@ mod tests {
         // consumes only the policy persisted with this run.
         let restored = HumanReviewScheduler::restore(&routine, checkpoint, &identity).unwrap();
         assert_eq!(restored.checkpoint().retry_policy, original);
+    }
+
+    #[test]
+    fn duplicate_cross_call_handoffs_are_dropped_for_the_same_run_and_target() {
+        let routine = RoutineManifest {
+            name: "Fan-in".to_string(),
+            slug: Slug::derive("fan-in"),
+            description: None,
+            entry_steps: vec![Slug::derive("a"), Slug::derive("b")],
+            steps: vec![
+                step("a", RoutineStepType::Agent, json!({})),
+                step("b", RoutineStepType::Agent, json!({})),
+                step("done", RoutineStepType::Terminal, json!({})),
+            ],
+            edges: vec![
+                edge("a", "done", RoutineEdgeCondition::Always),
+                edge("b", "done", RoutineEdgeCondition::Always),
+            ],
+        };
+        let mut scheduler = HumanReviewScheduler::new(&routine, identity(Uuid::new_v4()));
+        let handoff = |source: &str| RoutineHandoff {
+            source_step: Slug::derive(source),
+            target_step: Slug::derive("done"),
+            handoff: json!({"summary": "same payload"}),
+            purpose: None,
+            summary: None,
+            edge_condition: RoutineEdgeCondition::Always,
+        };
+
+        scheduler.start_step(&Slug::derive("a")).unwrap();
+        scheduler
+            .complete_step(&Slug::derive("a"), result("a"), vec![handoff("a")])
+            .unwrap();
+        scheduler.start_step(&Slug::derive("b")).unwrap();
+        scheduler
+            .complete_step(&Slug::derive("b"), result("b"), vec![handoff("b")])
+            .unwrap();
+
+        let checkpoint = scheduler.checkpoint();
+        let handoffs = checkpoint.handoffs.get(&Slug::derive("done"));
+        assert_eq!(handoffs.map(Vec::len), Some(1));
     }
 
     #[test]

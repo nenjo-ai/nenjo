@@ -5,15 +5,18 @@ use nenjo::memory::MemoryScope;
 use nenjo::routines::human_materialization::RoutineCheckpoint;
 use nenjo_sessions::{
     CheckpointPatch, ExecutionPhase, SessionCheckpointUpdate, SessionKind, SessionOwnerKind,
-    SessionRefs, SessionRuntimeEvent, SessionStatus, SessionTransition, SessionUpsert,
-    TaskSessionUpsert, WorktreeSnapshot,
+    SessionRecord, SessionRefs, SessionRuntime, SessionRuntimeEvent, SessionStatus, SessionSummary,
+    SessionTerminal, SessionTranscriptAppend, SessionTranscriptEventPayload, SessionTransition,
+    SessionUpsert, TaskSessionUpsert, TranscriptQuery, TranscriptState, WorktreeSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::session::{TurnEventContext, session_runtime_events_from_turn_event};
+use crate::session::{
+    TurnEventContext, session_runtime_events_from_turn_event, task_session_upsert_event,
+};
 use crate::{Harness, ProviderRuntime};
 
 /// Namespaced execution-owned payload stored in a generic session checkpoint.
@@ -51,10 +54,147 @@ pub fn task_memory_namespace(agent_name: Option<&str>, project_slug: &str) -> Op
 /// Identity and durable state for one task session upsert.
 #[derive(Clone)]
 pub struct TaskSessionRecord<'a> {
+    /// Per-execution session id; `task_id` remains the parent task.
+    pub session_id: Uuid,
     pub task_id: Uuid,
     pub memory_namespace: Option<&'a str>,
     pub execution_run_id: Uuid,
     pub status: SessionStatus,
+    pub title: Option<&'a str>,
+    pub error_code: Option<&'a str>,
+    pub error_summary: Option<&'a str>,
+}
+
+/// Build the terminal transcript and status events for a failed session.
+pub fn session_failed_events(
+    session_id: Uuid,
+    code: &str,
+    summary: &str,
+) -> Vec<SessionRuntimeEvent> {
+    let summary = SessionSummary::bounded(summary, SessionSummary::ERROR_SUMMARY_MAX_CHARS);
+    vec![
+        SessionRuntimeEvent::TranscriptAppend(SessionTranscriptAppend {
+            session_id,
+            turn_id: None,
+            payload: SessionTranscriptEventPayload::SessionFailed {
+                code: code.to_string(),
+                summary: summary.clone(),
+            },
+            transcript_state: TranscriptState::Clean,
+        }),
+        SessionRuntimeEvent::Terminal(SessionTerminal {
+            session_id,
+            status: SessionStatus::Failed,
+            reason_code: code.to_string(),
+            reason_summary: summary,
+        }),
+    ]
+}
+
+/// Classify a failure into a machine-readable code.
+///
+/// `has_turn_activity` is false when the transcript contains only the initial
+/// `SessionStarted` event, which distinguishes a pre-start failure from a
+/// mid-run failure.
+pub fn classify_failure(message: &str, has_turn_activity: bool) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("budget") || lower.contains("max_tokens") || lower.contains("token limit") {
+        "budget_exhausted"
+    } else if lower.contains("provider")
+        || lower.contains("openai")
+        || lower.contains("anthropic")
+        || lower.contains("model request")
+        || lower.contains("model returned")
+    {
+        "model_provider_error"
+    } else if !has_turn_activity {
+        "failed_before_start"
+    } else {
+        "internal"
+    }
+}
+
+/// Classify a failure using the persisted transcript to decide whether any
+/// turn activity happened before the failure.
+pub async fn failure_code<SessionRt>(
+    sessions: &crate::HarnessSessions<SessionRt>,
+    session_id: Uuid,
+    message: &str,
+) -> &'static str
+where
+    SessionRt: SessionRuntime + 'static,
+{
+    let has_turn_activity = match sessions
+        .read_transcript(
+            session_id,
+            TranscriptQuery {
+                after_seq: None,
+                limit: Some(16),
+            },
+        )
+        .await
+    {
+        Ok(events) => events.iter().any(|event| {
+            !matches!(
+                &event.payload,
+                SessionTranscriptEventPayload::SessionStarted { .. }
+            )
+        }),
+        Err(_) => true,
+    };
+    classify_failure(message, has_turn_activity)
+}
+
+/// Resolve the local task session row for an execution run.
+///
+/// New sessions are keyed by `execution_run_id`. Historical sessions were keyed
+/// by the parent `task_id`; the task-keyed row is only used when it is either
+/// legacy (`execution_run_id` unset) or already bound to this execution run.
+pub async fn task_session_for_execution<SessionRt>(
+    sessions: &crate::HarnessSessions<SessionRt>,
+    execution_run_id: Uuid,
+    task_id: Uuid,
+) -> anyhow::Result<Option<SessionRecord>>
+where
+    SessionRt: SessionRuntime + 'static,
+{
+    if let Some(record) = sessions.get(execution_run_id).await?
+        && (record.execution_run_id == Some(execution_run_id)
+            || record.session_id == execution_run_id)
+    {
+        return Ok(Some(record));
+    }
+    if let Some(record) = sessions.get(task_id).await?
+        && (record.execution_run_id.is_none() || record.execution_run_id == Some(execution_run_id))
+        && (record.session_id == task_id || record.task_id == Some(task_id))
+    {
+        return Ok(Some(record));
+    }
+    Ok(sessions
+        .list()
+        .await?
+        .into_iter()
+        .find(|record| record.execution_run_id == Some(execution_run_id)))
+}
+
+/// Build the terminal transcript and status events for a cancelled session.
+pub fn session_cancelled_events(session_id: Uuid, reason: &str) -> Vec<SessionRuntimeEvent> {
+    vec![
+        SessionRuntimeEvent::TranscriptAppend(SessionTranscriptAppend {
+            session_id,
+            turn_id: None,
+            payload: SessionTranscriptEventPayload::TurnInterrupted {
+                reason: reason.to_string(),
+            },
+            transcript_state: TranscriptState::Clean,
+        }),
+        SessionRuntimeEvent::Terminal(SessionTerminal {
+            session_id,
+            status: SessionStatus::Cancelled,
+            reason_code: "cancelled".to_string(),
+            reason_summary: reason.to_string(),
+        }),
+    ]
 }
 
 /// Whether a task-session write must finish before execution continues.
@@ -79,6 +219,7 @@ where
     SessionRt: nenjo_sessions::SessionRuntime + 'static,
 {
     let upsert = TaskSessionUpsert {
+        session_id: params.session_id,
         task_id: params.task_id,
         status: params.status,
         project: (!project_slug.is_empty()).then(|| project_slug.to_string()),
@@ -90,21 +231,40 @@ where
             "source": "harness_task",
             "project_slug": project_slug,
             "agent_name": agent_name,
+            "task_id": params.task_id,
+            "title": params.title,
+            "error_code": params.error_code,
+            "error_summary": params.error_summary,
         }),
     };
+    let mut events = vec![task_session_upsert_event(upsert.clone())];
+    if params.status == SessionStatus::Failed {
+        events.extend(session_failed_events(
+            params.session_id,
+            params.error_code.unwrap_or("failed"),
+            params
+                .error_summary
+                .unwrap_or("task session failed without a recorded error"),
+        ));
+    }
 
     match mode {
         SessionUpsertMode::Await => {
             harness.sessions().upsert_task(upsert).await?;
+            if params.status == SessionStatus::Failed {
+                harness.sessions().record_events_best_effort(
+                    params.session_id,
+                    SessionOwnerKind::Task,
+                    events.split_off(1),
+                );
+            }
         }
         SessionUpsertMode::Spawn => {
-            let harness = harness.clone();
-            let task_id = params.task_id;
-            tokio::spawn(async move {
-                if let Err(error) = harness.sessions().upsert_task(upsert).await {
-                    warn!(error = %error, task_id = %task_id, "Failed to upsert task session");
-                }
-            });
+            harness.sessions().record_events_best_effort(
+                params.session_id,
+                SessionOwnerKind::Task,
+                events,
+            );
         }
     }
     Ok(())
@@ -212,7 +372,7 @@ pub fn transition_routine_step_session<P, SessionRt>(
 /// Persist a task checkpoint through the harness session runtime.
 pub async fn update_task_checkpoint<P, SessionRt>(
     harness: &Harness<P, SessionRt>,
-    task_id: Uuid,
+    session_id: Uuid,
     phase: ExecutionPhase,
     worktree: Option<WorktreeSnapshot>,
 ) where
@@ -222,7 +382,7 @@ pub async fn update_task_checkpoint<P, SessionRt>(
     if let Err(error) = harness
         .sessions()
         .update_checkpoint(SessionCheckpointUpdate {
-            session_id: task_id,
+            session_id,
             phase,
             worktree: match worktree {
                 Some(worktree) => CheckpointPatch::Replace(worktree),
@@ -242,7 +402,7 @@ pub async fn update_task_checkpoint<P, SessionRt>(
         })
         .await
     {
-        warn!(error = %error, task_id = %task_id, "Failed to update task checkpoint through session runtime");
+        warn!(error = %error, session_id = %session_id, "Failed to update task checkpoint through session runtime");
     }
 }
 
@@ -251,7 +411,7 @@ pub async fn update_task_checkpoint<P, SessionRt>(
 /// across unrelated phase updates.
 pub async fn update_task_routine_checkpoint<P, SessionRt>(
     harness: &Harness<P, SessionRt>,
-    task_id: Uuid,
+    session_id: Uuid,
     state: &RoutineCheckpoint,
 ) -> anyhow::Result<()>
 where
@@ -262,7 +422,7 @@ where
     harness
         .sessions()
         .update_checkpoint(SessionCheckpointUpdate {
-            session_id: task_id,
+            session_id,
             phase: ExecutionPhase::Waiting,
             worktree: CheckpointPatch::Preserve,
             active_tool_name: CheckpointPatch::Preserve,
@@ -277,7 +437,7 @@ where
 pub async fn transition_task_session<P, SessionRt>(
     harness: &Harness<P, SessionRt>,
     worker_id: &str,
-    task_id: Uuid,
+    session_id: Uuid,
     phase: Option<ExecutionPhase>,
     status: SessionStatus,
 ) where
@@ -287,7 +447,7 @@ pub async fn transition_task_session<P, SessionRt>(
     let _ = harness
         .sessions()
         .transition(SessionTransition {
-            session_id: task_id,
+            session_id,
             worker_id: worker_id.to_string(),
             phase,
             status,
@@ -297,10 +457,298 @@ pub async fn transition_task_session<P, SessionRt>(
 
 #[cfg(test)]
 mod tests {
-    use nenjo_sessions::SessionRuntimeEvent;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use chrono::Utc;
+    use nenjo_sessions::{
+        SessionKind, SessionLease, SessionLeaseGrant, SessionLeaseRequest, SessionRecord,
+        SessionRefs, SessionRuntime, SessionRuntimeEvent, SessionStatus, SessionSummary,
+        SessionTranscriptEvent, SessionTranscriptEventPayload, SessionWriteOutcome,
+        TranscriptQuery,
+    };
     use uuid::Uuid;
 
-    use super::{RoutineStepSessionRecord, routine_step_session_upsert_event};
+    use super::{
+        RoutineStepSessionRecord, TaskSessionUpsert, classify_failure, failure_code,
+        routine_step_session_upsert_event, task_session_for_execution, task_session_upsert_event,
+    };
+
+    fn session_record(
+        session_id: Uuid,
+        task_id: Uuid,
+        execution_run_id: Option<Uuid>,
+    ) -> SessionRecord {
+        SessionRecord {
+            session_id,
+            kind: SessionKind::Task,
+            status: SessionStatus::Active,
+            project: None,
+            agent: None,
+            task_id: Some(task_id),
+            routine: None,
+            execution_run_id,
+            parent_session_id: None,
+            version: 1,
+            refs: SessionRefs::default(),
+            lease: SessionLease::default(),
+            domain: None,
+            summary: SessionSummary::default(),
+            metadata: serde_json::Value::Null,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            completed_at: None,
+        }
+    }
+
+    struct LookupStub {
+        records: HashMap<Uuid, SessionRecord>,
+    }
+
+    #[async_trait]
+    impl SessionRuntime for LookupStub {
+        async fn acquire_session_lease(
+            &self,
+            request: SessionLeaseRequest,
+        ) -> anyhow::Result<SessionLeaseGrant> {
+            Ok(SessionLeaseGrant {
+                session_id: request.session_id,
+                worker_id: request.worker_id,
+                lease_token: Uuid::new_v4(),
+                lease_expires_at: Utc::now() + Duration::from_secs(60),
+            })
+        }
+
+        async fn renew_session_lease(
+            &self,
+            _grant: &SessionLeaseGrant,
+            _ttl: Duration,
+        ) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        async fn release_session_lease(&self, _grant: SessionLeaseGrant) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn record_batch(
+            &self,
+            _grant: &SessionLeaseGrant,
+            _events: Vec<SessionRuntimeEvent>,
+        ) -> anyhow::Result<SessionWriteOutcome> {
+            Ok(SessionWriteOutcome { applied: 0 })
+        }
+
+        async fn get_session(&self, session_id: Uuid) -> anyhow::Result<Option<SessionRecord>> {
+            Ok(self.records.get(&session_id).cloned())
+        }
+
+        async fn list_sessions(&self) -> anyhow::Result<Vec<SessionRecord>> {
+            Ok(self.records.values().cloned().collect())
+        }
+    }
+
+    struct TranscriptStub {
+        transcripts: Mutex<HashMap<Uuid, Vec<SessionTranscriptEvent>>>,
+    }
+
+    #[async_trait]
+    impl SessionRuntime for TranscriptStub {
+        async fn acquire_session_lease(
+            &self,
+            request: SessionLeaseRequest,
+        ) -> anyhow::Result<SessionLeaseGrant> {
+            Ok(SessionLeaseGrant {
+                session_id: request.session_id,
+                worker_id: request.worker_id,
+                lease_token: Uuid::new_v4(),
+                lease_expires_at: Utc::now() + Duration::from_secs(60),
+            })
+        }
+
+        async fn renew_session_lease(
+            &self,
+            _grant: &SessionLeaseGrant,
+            _ttl: Duration,
+        ) -> anyhow::Result<bool> {
+            Ok(true)
+        }
+
+        async fn release_session_lease(&self, _grant: SessionLeaseGrant) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn record_batch(
+            &self,
+            _grant: &SessionLeaseGrant,
+            _events: Vec<SessionRuntimeEvent>,
+        ) -> anyhow::Result<SessionWriteOutcome> {
+            Ok(SessionWriteOutcome { applied: 0 })
+        }
+
+        async fn read_transcript(
+            &self,
+            session_id: Uuid,
+            _query: TranscriptQuery,
+        ) -> anyhow::Result<Vec<SessionTranscriptEvent>> {
+            Ok(self
+                .transcripts
+                .lock()
+                .unwrap()
+                .get(&session_id)
+                .cloned()
+                .unwrap_or_default())
+        }
+    }
+
+    #[tokio::test]
+    async fn task_session_lookup_uses_execution_run_and_falls_back_to_legacy_task_row() {
+        let task_id = Uuid::new_v4();
+        let execution_run_id = Uuid::new_v4();
+        let new_stub = Arc::new(LookupStub {
+            records: HashMap::from([(
+                execution_run_id,
+                session_record(execution_run_id, task_id, Some(execution_run_id)),
+            )]),
+        });
+        let new_sessions = crate::HarnessSessions::new(
+            new_stub.clone(),
+            crate::session::SessionEventWriter::spawn(new_stub),
+        );
+        let found = task_session_for_execution(&new_sessions, execution_run_id, task_id)
+            .await
+            .unwrap()
+            .expect("new execution-keyed session should resolve");
+        assert_eq!(found.session_id, execution_run_id);
+
+        let legacy_run_id = Uuid::new_v4();
+        let legacy_stub = Arc::new(LookupStub {
+            records: HashMap::from([(task_id, session_record(task_id, task_id, None))]),
+        });
+        let legacy_sessions = crate::HarnessSessions::new(
+            legacy_stub.clone(),
+            crate::session::SessionEventWriter::spawn(legacy_stub),
+        );
+        let found = task_session_for_execution(&legacy_sessions, legacy_run_id, task_id)
+            .await
+            .unwrap()
+            .expect("legacy task-keyed session should still resolve");
+        assert_eq!(found.session_id, task_id);
+    }
+
+    #[tokio::test]
+    async fn task_session_lookup_prefers_new_execution_row_over_legacy_task_row() {
+        let task_id = Uuid::new_v4();
+        let execution_run_id = Uuid::new_v4();
+        let stub = Arc::new(LookupStub {
+            records: HashMap::from([
+                (task_id, session_record(task_id, task_id, None)),
+                (
+                    execution_run_id,
+                    session_record(execution_run_id, task_id, Some(execution_run_id)),
+                ),
+            ]),
+        });
+        let sessions = crate::HarnessSessions::new(
+            stub.clone(),
+            crate::session::SessionEventWriter::spawn(stub),
+        );
+
+        let found = task_session_for_execution(&sessions, execution_run_id, task_id)
+            .await
+            .unwrap()
+            .expect("execution-keyed session should win");
+        assert_eq!(found.session_id, execution_run_id);
+        assert_eq!(found.execution_run_id, Some(execution_run_id));
+    }
+
+    #[tokio::test]
+    async fn failure_code_reads_the_execution_run_transcript_not_the_parent_task() {
+        let execution_run_id = Uuid::new_v4();
+        let task_id = Uuid::new_v4();
+        let stub = Arc::new(TranscriptStub {
+            transcripts: Mutex::new(HashMap::from([(
+                execution_run_id,
+                vec![SessionTranscriptEvent {
+                    session_id: execution_run_id,
+                    turn_id: None,
+                    seq: 1,
+                    recorded_at: Utc::now(),
+                    payload: SessionTranscriptEventPayload::ConversationMessage {
+                        message: nenjo_models::ConversationMessage::chat(
+                            nenjo_models::ChatMessage::user("work already started"),
+                        ),
+                    },
+                }],
+            )])),
+        });
+        let sessions = crate::HarnessSessions::new(
+            stub.clone(),
+            crate::session::SessionEventWriter::spawn(stub.clone()),
+        );
+
+        assert_eq!(
+            failure_code(&sessions, execution_run_id, "boom").await,
+            "internal"
+        );
+        assert_eq!(
+            failure_code(&sessions, task_id, "boom").await,
+            "failed_before_start"
+        );
+    }
+
+    #[test]
+    fn failure_classification_distinguishes_pre_start_and_provider_errors() {
+        assert_eq!(classify_failure("boom", false), "failed_before_start");
+        assert_eq!(classify_failure("boom", true), "internal");
+        assert_eq!(
+            classify_failure("model provider returned 500", true),
+            "model_provider_error"
+        );
+        assert_eq!(
+            classify_failure("token budget exhausted", true),
+            "budget_exhausted"
+        );
+    }
+
+    #[test]
+    fn task_session_upsert_uses_execution_run_id_as_session_identity() {
+        let task_id = Uuid::new_v4();
+        let first_run = Uuid::new_v4();
+        let second_run = Uuid::new_v4();
+        let upsert = |session_id| {
+            task_session_upsert_event(TaskSessionUpsert {
+                session_id,
+                task_id,
+                status: SessionStatus::Active,
+                project: Some("core".to_string()),
+                agent: Some("tester".to_string()),
+                routine: None,
+                execution_run_id: session_id,
+                memory_namespace: None,
+                metadata: serde_json::Value::Null,
+            })
+        };
+        let first = upsert(first_run);
+        let second = upsert(second_run);
+        let session_id = |event: &SessionRuntimeEvent| match event {
+            SessionRuntimeEvent::SessionUpsert(upsert) => upsert.session_id,
+            _ => panic!("expected session upsert"),
+        };
+        assert_eq!(session_id(&first), first_run);
+        assert_eq!(session_id(&second), second_run);
+        assert_ne!(session_id(&first), session_id(&second));
+        match first {
+            SessionRuntimeEvent::SessionUpsert(upsert) => {
+                assert_eq!(upsert.task_id, Some(task_id));
+                assert_eq!(upsert.execution_run_id, Some(first_run));
+            }
+            _ => unreachable!(),
+        }
+    }
 
     #[test]
     fn routine_step_session_uses_step_run_id_with_parent_task_metadata() {

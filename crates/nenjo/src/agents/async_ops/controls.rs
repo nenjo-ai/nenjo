@@ -175,28 +175,57 @@ async fn wait_for_operations(
     manager: &AsyncOpManager,
     args: WaitOperationsArgs,
 ) -> AsyncControlResult<AsyncOpWaitResult> {
-    if !manager
-        .has_open_model_visible_matching(args.kind, AsyncControl::Wait)
-        .await
-    {
-        return AsyncControlResult::no_matching_operations();
+    let filter = AsyncOpWaitFilter::control(AsyncControl::Wait, args.kind);
+    let queued = manager.drain_signals_now(filter.clone()).await;
+    if !queued.is_empty() {
+        return AsyncControlResult::from_parts(
+            vec![AsyncOpWaitResult {
+                requested_seconds: args.seconds,
+                cap_seconds: super::WAIT_CAP_SECONDS,
+                elapsed_seconds: 0,
+                woken_by: super::classify_wake(&queued),
+                updates: queued,
+                budget_exhausted: None,
+            }],
+            Vec::new(),
+        );
     }
-    let wait = manager.wait(
-        args.seconds,
-        AsyncOpWaitFilter::control(AsyncControl::Wait, args.kind),
-    );
+    let open_operations = manager.open_model_visible_count().await;
+    let matched_operations = manager.matching_count(args.kind, AsyncControl::Wait).await;
+    if open_operations == 0 || matched_operations == 0 {
+        return AsyncControlResult::no_matching_operations_with_counts(
+            open_operations,
+            matched_operations,
+            0,
+        )
+        .with_wait_cap(args.seconds, super::WAIT_CAP_SECONDS);
+    }
+    let wait = manager.wait(args.seconds, filter);
     let result = if let Some(turn_input) = turn_loop::current_turn_input() {
         tokio::select! {
             result = wait => result,
             _ = turn_input.notified() => AsyncOpWaitResult {
+                requested_seconds: args.seconds,
+                cap_seconds: super::WAIT_CAP_SECONDS,
                 elapsed_seconds: 0,
                 woken_by: "user_message",
                 updates: Vec::new(),
+                budget_exhausted: None,
             },
         }
     } else {
         wait.await
     };
+    if result.updates.is_empty() {
+        let open_operations = manager.open_model_visible_count().await;
+        let matched_operations = manager.matching_count(args.kind, AsyncControl::Wait).await;
+        return AsyncControlResult::no_matching_operations_with_counts(
+            open_operations,
+            matched_operations,
+            result.elapsed_seconds,
+        )
+        .with_wait_cap(args.seconds, super::WAIT_CAP_SECONDS);
+    }
     AsyncControlResult::from_parts(vec![result], Vec::new())
 }
 

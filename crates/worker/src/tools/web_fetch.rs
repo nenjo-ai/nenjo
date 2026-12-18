@@ -305,8 +305,8 @@ impl Tool for WebFetchTool {
 
     fn description(&self) -> &str {
         "Fetch a web page and return its content as clean plain text. \
-         HTML pages are automatically converted to readable text. \
-         JSON and plain text responses are returned as-is. \
+         HTML pages are automatically converted to readable text unless raw=true. \
+         JSON, plain text, and CSV responses are returned as-is. Set raw=true to skip \
          Only GET requests; follows redirects. \
          Security: allowlist-only hosts, no local/private hosts unless explicitly enabled and allowlisted."
     }
@@ -318,6 +318,10 @@ impl Tool for WebFetchTool {
                 "url": {
                     "type": "string",
                     "description": "The HTTP or HTTPS URL to fetch"
+                },
+                "raw": {
+                    "type": "boolean",
+                    "description": "Return the exact response body without HTML-to-text conversion. Newlines and whitespace are preserved; size limits still apply."
                 }
             },
             "required": ["url"]
@@ -329,6 +333,7 @@ impl Tool for WebFetchTool {
             .get("url")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("Missing 'url' parameter"))?;
+        let raw = args.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
 
         if !self.security.can_act() {
             return Ok(ToolResult {
@@ -412,20 +417,13 @@ impl Tool for WebFetchTool {
             .unwrap_or("")
             .to_lowercase();
 
-        let body_mode = if content_type.contains("text/html") || content_type.is_empty() {
-            "html"
-        } else if content_type.contains("text/plain")
-            || content_type.contains("text/markdown")
-            || content_type.contains("application/json")
-        {
-            "plain"
-        } else {
+        let Some(body_mode) = web_fetch_body_mode(&content_type) else {
             return Ok(ToolResult {
                 success: false,
                 output: String::new().into(),
                 error: Some(format!(
                     "Unsupported content type: {content_type}. \
-                     fetch_web_page supports text/html, text/plain, text/markdown, and application/json."
+                     fetch_web_page supports text/html, text/plain, text/markdown, text/csv, application/csv, and application/json."
                 )),
             });
         };
@@ -441,7 +439,7 @@ impl Tool for WebFetchTool {
             }
         };
 
-        let text = if body_mode == "html" {
+        let text = if body_mode == "html" && !raw {
             nanohtml2text::html2text(&body)
         } else {
             body
@@ -455,6 +453,22 @@ impl Tool for WebFetchTool {
             error: None,
         })
     }
+}
+
+fn web_fetch_body_mode(content_type: &str) -> Option<&'static str> {
+    let content_type = content_type.to_ascii_lowercase();
+    if content_type.contains("text/html") || content_type.is_empty() {
+        return Some("html");
+    }
+    if content_type.contains("text/plain")
+        || content_type.contains("text/markdown")
+        || content_type.contains("text/csv")
+        || content_type.contains("application/csv")
+        || content_type.contains("application/json")
+    {
+        return Some("plain");
+    }
+    None
 }
 
 // ── Helper functions (independent from http_request.rs per DRY rule-of-three) ──
@@ -795,6 +809,17 @@ mod tests {
         assert!(schema["properties"]["url"].is_object());
         let required = schema["required"].as_array().unwrap();
         assert!(required.iter().any(|v| v.as_str() == Some("url")));
+    }
+
+    #[test]
+    fn csv_and_raw_text_content_types_are_returned_without_conversion() {
+        assert_eq!(
+            web_fetch_body_mode("text/csv; charset=utf-8"),
+            Some("plain")
+        );
+        assert_eq!(web_fetch_body_mode("application/csv"), Some("plain"));
+        assert_eq!(web_fetch_body_mode("text/plain"), Some("plain"));
+        assert_eq!(web_fetch_body_mode("image/png"), None);
     }
 
     #[tokio::test]

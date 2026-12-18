@@ -676,7 +676,7 @@ impl SecurityPolicy {
                 return Err(Box::new(self.shell_denial(
                     ShellDenialRule::BlockedExecutable,
                     format!(
-                        "Executable '{base_cmd}' is unavailable under the compatibility policy"
+                        "Executable '{base_cmd}' is blocked by the compatibility policy. `command -v` may still find it on PATH, but does not bypass this policy."
                     ),
                     Some(base_cmd.to_owned()),
                     blocked_command_suggestion(base_cmd),

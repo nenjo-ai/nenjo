@@ -513,6 +513,9 @@ fn build_description(step_kind: RoutingStepKind, routes: &[RouteOption]) -> Stri
             "Submit the final result for this gate routine step. Use verdict=\"pass\" when the previous result satisfies the gate criteria and route only the on_pass targets. Use verdict=\"fail\" when the previous result does not satisfy the criteria and route only the on_fail targets. For any verdict that activates routes, include exactly one next_steps item for every matching edge. Each next_steps.handoff must be the concrete payload for that downstream step: actual data, evidence, artifacts, decisions, or a specific work item. Do not put route instructions, summaries of what should happen, or a restatement of handoff_instructions in handoff.".to_string()
         }
     };
+    description.push_str(
+        "\nThe runtime accepts exactly one route per activated target_step; duplicate target_step entries are rejected.",
+    );
     for route in routes {
         description.push_str(&format!(
             "\n- target_step={} target_name=\"{}\" condition={} purpose=\"{}\" handoff_instructions=\"{}\" handoff_schema={}",

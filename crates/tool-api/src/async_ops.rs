@@ -43,6 +43,21 @@ pub struct AsyncControlResult<T> {
     pub status: AsyncControlResultStatus,
     pub results: Vec<T>,
     pub rejected: Vec<AsyncControlRejection>,
+    /// Open model-visible operations at the time a wait returned without updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_operations: Option<usize>,
+    /// Operations matching the requested kind/control at wait time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_operations: Option<usize>,
+    /// Actual elapsed seconds for a wait that returned without updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_seconds: Option<u64>,
+    /// Requested wait duration before cap enforcement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_seconds: Option<u64>,
+    /// Maximum wait duration accepted by the runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cap_seconds: Option<u64>,
 }
 
 impl<T> AsyncControlResult<T> {
@@ -56,6 +71,11 @@ impl<T> AsyncControlResult<T> {
             status,
             results,
             rejected,
+            open_operations: None,
+            matched_operations: None,
+            elapsed_seconds: None,
+            requested_seconds: None,
+            cap_seconds: None,
         }
     }
 
@@ -64,7 +84,38 @@ impl<T> AsyncControlResult<T> {
             status: AsyncControlResultStatus::NoMatchingOperations,
             results: Vec::new(),
             rejected: Vec::new(),
+            open_operations: None,
+            matched_operations: None,
+            elapsed_seconds: None,
+            requested_seconds: None,
+            cap_seconds: None,
         }
+    }
+
+    /// Report an empty wait with enough context for the model to distinguish
+    /// "no operations" from "matching operations still running".
+    pub fn no_matching_operations_with_counts(
+        open_operations: usize,
+        matched_operations: usize,
+        elapsed_seconds: u64,
+    ) -> Self {
+        Self {
+            status: AsyncControlResultStatus::NoMatchingOperations,
+            results: Vec::new(),
+            rejected: Vec::new(),
+            open_operations: Some(open_operations),
+            matched_operations: Some(matched_operations),
+            elapsed_seconds: Some(elapsed_seconds),
+            requested_seconds: None,
+            cap_seconds: None,
+        }
+    }
+
+    /// Attach the requested duration and runtime cap to an empty wait.
+    pub fn with_wait_cap(mut self, requested_seconds: u64, cap_seconds: u64) -> Self {
+        self.requested_seconds = Some(requested_seconds);
+        self.cap_seconds = Some(cap_seconds);
+        self
     }
 }
 
@@ -171,6 +222,8 @@ pub enum AsyncOperationStatus {
     Completed,
     Failed,
     Stopped,
+    /// Wait budget for consecutive empty waits was exhausted.
+    BudgetExhausted,
 }
 
 impl AsyncOperationStatus {
@@ -181,6 +234,7 @@ impl AsyncOperationStatus {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
+            Self::BudgetExhausted => "budget_exhausted",
         }
     }
 
@@ -268,6 +322,7 @@ pub enum AsyncOperationSignalKind {
     Completed,
     Failed,
     Stopped,
+    BudgetExhausted,
 }
 
 impl AsyncOperationSignalKind {
@@ -280,6 +335,7 @@ impl AsyncOperationSignalKind {
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Stopped => "stopped",
+            Self::BudgetExhausted => "budget_exhausted",
         }
     }
 }
@@ -356,7 +412,7 @@ pub fn wait_operations_parameters_schema() -> serde_json::Value {
     json!({
         "type": "object",
         "properties": {
-            "seconds": {"type": "integer", "minimum": 1, "maximum": 30},
+            "seconds": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Requested wait seconds. Values above 30 are capped at 30; the result reports requested_seconds and cap_seconds."},
             "kind": operation_kind_schema(),
             "reason": {"type": "string"}
         },

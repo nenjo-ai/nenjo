@@ -78,7 +78,7 @@ impl WorkerManifestRefreshCoordinator {
         let argument_bindings = load_platform_package_argument_bindings(&self.config)
             .context("failed to reload package argument bindings after platform mutation")?;
 
-        self.external_mcp.reconcile(&manifest.mcp_servers).await;
+        self.external_mcp.reconcile(&manifest.mcp_servers).await?;
         self.skill_registry
             .reconcile(&manifest.skills, &manifest.hooks);
         self.harness
@@ -202,7 +202,7 @@ impl WorkerAssembly {
         })
         .await?;
         let manifest = provider.manifest_snapshot();
-        external_mcp.reconcile(&manifest.mcp_servers).await;
+        external_mcp.reconcile(&manifest.mcp_servers).await?;
         skill_registry.reconcile(&manifest.skills, &manifest.hooks);
 
         let worker_name = config

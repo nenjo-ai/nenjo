@@ -21,6 +21,7 @@ use crate::request::TaskRequest;
 use crate::session::{
     TurnEventContext, session_runtime_events_from_turn_event, task_session_upsert_event,
 };
+use crate::task_session::{session_cancelled_events, session_failed_events};
 use crate::{Harness, ProviderRuntime};
 
 pub(crate) async fn task_stream<P, SessionRt>(
@@ -91,7 +92,7 @@ where
     let memory_namespace = harness.sessions().memory_namespace(request.task_id).await?;
     let lease = harness
         .sessions()
-        .acquire_lease(request.task_id, "harness", SessionOwnerKind::Task)
+        .acquire_lease(execution_run_id, "harness", SessionOwnerKind::Task)
         .await?;
     harness
         .sessions()
@@ -99,6 +100,7 @@ where
             &lease,
             vec![
                 task_session_upsert_event(TaskSessionUpsert {
+                    session_id: execution_run_id,
                     task_id: request.task_id,
                     status: SessionStatus::Active,
                     project: request.project.as_ref().map(ToString::to_string),
@@ -110,10 +112,11 @@ where
                         "source": "harness_task",
                         "project_slug": pslug,
                         "routine_slug": routine.to_string(),
+                        "title": request.title.clone(),
                     }),
                 }),
                 SessionRuntimeEvent::Transition(SessionTransition {
-                    session_id: request.task_id,
+                    session_id: execution_run_id,
                     worker_id: "harness".to_string(),
                     phase: Some(ExecutionPhase::CallingModel),
                     status: SessionStatus::Active,
@@ -126,7 +129,7 @@ where
         .routine(&routine)
         .map_err(anyhow::Error::from)?
         .with_session_binding(nenjo::routines::SessionBinding {
-            session_id: request.task_id,
+            session_id: execution_run_id,
             memory_namespace,
         })
         .run_stream(run)
@@ -158,7 +161,7 @@ where
                     match event {
                         Some(ev) => {
                             let _ = events_tx.send(HarnessEvent::Routine {
-                                session_id: task_id,
+                                session_id: execution_run_id,
                                 execution_run_id,
                                 event: ev,
                             });
@@ -170,12 +173,7 @@ where
                     handle.cancel();
                     harness.sessions().record_events(
                         lease.clone(),
-                        vec![SessionRuntimeEvent::Transition(SessionTransition {
-                            session_id: task_id,
-                            worker_id: "harness".to_string(),
-                            phase: Some(ExecutionPhase::Finalizing),
-                            status: SessionStatus::Cancelled,
-                        })],
+                        session_cancelled_events(execution_run_id, "cancelled by supervisor"),
                     );
                     break;
                 }
@@ -207,12 +205,16 @@ where
             Err(error) => {
                 harness.sessions().record_events(
                     lease.clone(),
-                    vec![SessionRuntimeEvent::Transition(SessionTransition {
-                        session_id: task_id,
-                        worker_id: "harness".to_string(),
-                        phase: Some(ExecutionPhase::Finalizing),
-                        status: SessionStatus::Failed,
-                    })],
+                    session_failed_events(
+                        execution_run_id,
+                        crate::task_session::failure_code(
+                            &harness.sessions(),
+                            execution_run_id,
+                            &error.to_string(),
+                        )
+                        .await,
+                        &error.to_string(),
+                    ),
                 );
                 if let Err(flush_error) = harness.sessions().flush_events(lease.clone()).await {
                     warn!(error = %flush_error, task_id = %task_id, "Failed to flush failed routine task session events");
@@ -223,19 +225,23 @@ where
                 return Err(error.into());
             }
         };
-        harness.sessions().record_events(
-            lease.clone(),
+        let terminal_events = if result.passed {
             vec![SessionRuntimeEvent::Transition(SessionTransition {
-                session_id: task_id,
+                session_id: execution_run_id,
                 worker_id: "harness".to_string(),
                 phase: Some(ExecutionPhase::Finalizing),
-                status: if result.passed {
-                    SessionStatus::Completed
-                } else {
-                    SessionStatus::Failed
-                },
-            })],
-        );
+                status: SessionStatus::Completed,
+            })]
+        } else {
+            session_failed_events(
+                execution_run_id,
+                "step_failed",
+                "routine step verdict was fail",
+            )
+        };
+        harness
+            .sessions()
+            .record_events(lease.clone(), terminal_events);
         if let Err(error) = harness.sessions().flush_events(lease.clone()).await {
             warn!(error = %error, task_id = %task_id, "Failed to flush completed routine task session events");
         }
@@ -330,7 +336,7 @@ where
     let memory_namespace = task_memory_namespace(Some(&aname), &pslug);
     let lease = harness
         .sessions()
-        .acquire_lease(request.task_id, "harness", SessionOwnerKind::Task)
+        .acquire_lease(execution_run_id, "harness", SessionOwnerKind::Task)
         .await?;
     harness
         .sessions()
@@ -338,6 +344,7 @@ where
             &lease,
             vec![
                 task_session_upsert_event(TaskSessionUpsert {
+                    session_id: execution_run_id,
                     task_id: request.task_id,
                     status: SessionStatus::Active,
                     project: request.project.as_ref().map(ToString::to_string),
@@ -350,10 +357,11 @@ where
                         "project_slug": pslug,
                         "agent_name": aname,
                         "agent_slug": agent.to_string(),
+                        "title": request.title.clone(),
                     }),
                 }),
                 SessionRuntimeEvent::Transition(SessionTransition {
-                    session_id: request.task_id,
+                    session_id: execution_run_id,
                     worker_id: "harness".to_string(),
                     phase: Some(ExecutionPhase::CallingModel),
                     status: SessionStatus::Active,
@@ -466,7 +474,7 @@ where
                                 "Harness task received turn event"
                             );
                             let session_event_context = TurnEventContext {
-                                session_id: task_id,
+                                session_id: execution_run_id,
                                 turn_id: Some(execution_run_id),
                                 agent_id,
                                 agent_name: Some(agent_name.clone()),
@@ -475,7 +483,7 @@ where
                             let runtime_events =
                                 session_runtime_events_from_turn_event(&session_event_context, &ev);
                             let _ = events_tx.send(HarnessEvent::Turn {
-                                session_id: task_id,
+                                session_id: execution_run_id,
                                 turn_id: Some(execution_run_id),
                                 event: ev,
                             });
@@ -491,12 +499,7 @@ where
                     handle.cancel();
                     harness.sessions().record_events(
                         lease.clone(),
-                        vec![SessionRuntimeEvent::Transition(SessionTransition {
-                            session_id: task_id,
-                            worker_id: "harness".to_string(),
-                            phase: Some(ExecutionPhase::Finalizing),
-                            status: SessionStatus::Cancelled,
-                        })],
+                        session_cancelled_events(execution_run_id, "cancelled by supervisor"),
                     );
                     cancellation_requested = true;
                 }
@@ -532,12 +535,16 @@ where
             Err(error) => {
                 harness.sessions().record_events(
                     lease.clone(),
-                    vec![SessionRuntimeEvent::Transition(SessionTransition {
-                        session_id: task_id,
-                        worker_id: "harness".to_string(),
-                        phase: Some(ExecutionPhase::Finalizing),
-                        status: SessionStatus::Failed,
-                    })],
+                    session_failed_events(
+                        execution_run_id,
+                        crate::task_session::failure_code(
+                            &harness.sessions(),
+                            execution_run_id,
+                            &error.to_string(),
+                        )
+                        .await,
+                        &error.to_string(),
+                    ),
                 );
                 if let Err(flush_error) = harness.sessions().flush_events(lease.clone()).await {
                     warn!(error = %flush_error, task_id = %task_id, "Failed to flush failed task session events");
@@ -551,7 +558,7 @@ where
         harness.sessions().record_events(
             lease.clone(),
             vec![SessionRuntimeEvent::Transition(SessionTransition {
-                session_id: task_id,
+                session_id: execution_run_id,
                 worker_id: "harness".to_string(),
                 phase: Some(ExecutionPhase::Finalizing),
                 status: SessionStatus::Completed,

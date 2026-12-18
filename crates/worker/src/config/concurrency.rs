@@ -172,6 +172,8 @@ pub struct ShellConfig {
     pub max_queued_processes: usize,
     /// Maximum admission wait in seconds; must be positive.
     pub queue_timeout_secs: u64,
+    /// Wall-clock timeout for one shell command in seconds.
+    pub timeout_secs: u64,
 }
 
 impl Default for ShellConfig {
@@ -180,6 +182,7 @@ impl Default for ShellConfig {
             max_concurrent_processes: 4,
             max_queued_processes: 64,
             queue_timeout_secs: 300,
+            timeout_secs: 60,
         }
     }
 }
@@ -192,7 +195,11 @@ impl ShellConfig {
             self.max_concurrent_processes,
             self.max_queued_processes,
             self.queue_timeout_secs,
-        )
+        )?;
+        if !(1..=3600).contains(&self.timeout_secs) {
+            bail!("shell: timeout_secs must be between 1 and 3600 seconds");
+        }
+        Ok(())
     }
 }
 

@@ -246,6 +246,7 @@ where
                     self.runtime.clone(),
                     skill_runtime.clone(),
                 )
+                .with_timeout_secs(self.config.shell.timeout_secs)
                 .with_admission_pool(self.shell_admission.clone()),
             ),
             Arc::new(FileReadTool::new(security.clone())),
@@ -426,15 +427,22 @@ where
             )));
         }
 
-        // HTTP request
+        // HTTP request. An enabled tool with no allowlist would fail every
+        // call, so keep it out of the model-facing surface until configured.
         if self.config.http_request.enabled {
-            tools.push(Arc::new(HttpRequestTool::new(
-                security.clone(),
-                self.config.http_request.allowed_hosts.clone(),
-                self.config.web.allow_private_hosts,
-                self.config.http_request.max_response_size,
-                self.config.http_request.timeout_secs,
-            )));
+            if self.config.http_request.allowed_hosts.is_empty() {
+                tracing::warn!(
+                    "http_request is enabled but http_request.allowed_hosts is empty; hiding the tool"
+                );
+            } else {
+                tools.push(Arc::new(HttpRequestTool::new(
+                    security.clone(),
+                    self.config.http_request.allowed_hosts.clone(),
+                    self.config.web.allow_private_hosts,
+                    self.config.http_request.max_response_size,
+                    self.config.http_request.timeout_secs,
+                )));
+            }
         }
 
         self.add_native_media_tools(agent, &mut tools);

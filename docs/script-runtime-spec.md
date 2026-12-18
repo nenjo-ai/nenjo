@@ -19,8 +19,14 @@ is no scope enum for the model to select:
 - `ctx.mcp.<toolName>({...args})` — MCP tools (`ToolOrigin::Mcp`)
 - `ctx.runtime.<toolName>({...args})` — host/platform tools
 - `ctx.mcp.list()` / `ctx.runtime.list()` — `{name, description, inputSchema}`
+- `ctx.list()` — namespace method names and harness keys
 - `ctx.log(...)` — streamed progress notes
-- `ctx.harness` — `{sessionId, project}` identity
+- `ctx.harness` — `{sessionId, project}` identity, or `{}` when unset
+
+Namespace keys are the full dispatched tool names, for example
+`ctx.mcp.mcp_get_accounts`. A missing method throws a `TypeError` naming the
+property path and the nearest matching method; it does not silently return
+`undefined`.
 
 ## Engine
 
@@ -45,7 +51,14 @@ Limits: 128 MiB heap, 1 MiB stack, 1 MiB return-value cap, 1k log lines /
 deadline OS thread cancelling a `CancellationToken`; the token trips the
 QuickJS interrupt handler, so CPU-bound loops die even on a current-thread
 executor. Return value reaches the model as a `{result, log}` envelope
-(pretty-printed JSON, machine-parseable even with log lines present).
+(pretty-printed JSON, machine-parseable even with log lines present). When the
+serialized return exceeds the cap, the engine discards the full value but
+returns a truncation summary in `result`: `{truncated: true, original_bytes,
+cap_bytes, top_level_key_count, top_level_keys: [{key, bytes}], hint}`.
+The tool result remains `success: true` because the script itself completed;
+consumers must branch on `result.truncated`, not on the tool failure flag.
+`ctx.<namespace>.raw(toolName, args)` returns the raw dispatched JSON string
+when a script needs the undecoded envelope.
 
 ## Async-operation lifecycle
 

@@ -193,10 +193,17 @@ impl SessionSearchIndex {
         })
     }
 
-    fn search(&self, query: &str, filter: &SessionSearchFilter) -> Result<Vec<SessionSearchHit>> {
+    fn search(
+        &self,
+        query: &str,
+        filter: &SessionSearchFilter,
+        conjunction: bool,
+    ) -> Result<Vec<SessionSearchHit>> {
         let searcher = self.reader.searcher();
         let mut parser = QueryParser::for_index(&self.index, self.schema.search_fields());
-        parser.set_conjunction_by_default();
+        if conjunction {
+            parser.set_conjunction_by_default();
+        }
         parser.set_field_boost(self.schema.title, 4.0);
         parser.set_field_boost(self.schema.role, 2.0);
         parser.set_field_boost(self.schema.body, 1.0);
@@ -296,6 +303,19 @@ pub trait SessionSearchBackend: Send + Sync {
     async fn search_corpus(&self) -> Result<(Vec<SessionSearchDoc>, SessionCorpusVersion)>;
 }
 
+/// Diagnostic result for a session search.
+#[derive(Debug, Clone)]
+pub struct SessionSearchReport {
+    pub hits: Vec<SessionSearchHit>,
+    pub documents_scanned: usize,
+    pub sessions_scanned: usize,
+    pub engine: &'static str,
+    pub index_error: Option<String>,
+    pub query_terms: Vec<String>,
+    pub matched_terms: Vec<String>,
+    pub retried_any: bool,
+}
+
 /// Cache plus backend: performs index-backed search with lexical fallback.
 pub struct SessionSearchService {
     backend: Arc<dyn SessionSearchBackend>,
@@ -323,19 +343,101 @@ impl SessionSearchService {
         if query.trim().is_empty() {
             return Ok(None);
         }
+        Ok(Some(
+            self.search_report(query, filter, limit, include_transcripts)
+                .await?
+                .hits,
+        ))
+    }
+
+    /// Search with coverage diagnostics and an OR fallback for empty
+    /// conjunction queries.
+    pub async fn search_report(
+        &self,
+        query: &str,
+        filter: &SessionSearchFilter,
+        limit: usize,
+        include_transcripts: bool,
+    ) -> Result<SessionSearchReport> {
+        let query_terms = query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect::<Vec<_>>();
+        if query.trim().is_empty() {
+            return Ok(SessionSearchReport {
+                hits: Vec::new(),
+                documents_scanned: 0,
+                sessions_scanned: 0,
+                engine: "empty",
+                index_error: None,
+                query_terms,
+                matched_terms: Vec::new(),
+                retried_any: false,
+            });
+        }
         let (mut docs, mut version) = self.backend.search_corpus().await?;
         if !include_transcripts {
             docs.retain(|doc| doc.role == "summary");
             version.summaries_only = true;
         }
-        match self
+        let documents_scanned = docs.len();
+        let sessions_scanned = docs
+            .iter()
+            .map(|doc| doc.session_id)
+            .collect::<BTreeSet<_>>()
+            .len();
+        let mut index_error = None;
+        let mut retried_any = false;
+        let (mut hits, mut engine) = match self
             .cache
-            .search(docs.clone(), &version, query, filter)
+            .search_with_mode(docs.clone(), &version, query, filter, true)
             .await
         {
-            Some(hits) => Ok(Some(hits)),
-            None => Ok(Some(lexical_search(&docs, query, filter, limit))),
+            Some(hits) => (hits, "index"),
+            None => {
+                index_error =
+                    Some("index unavailable; used lexical fallback for this query".to_string());
+                (
+                    lexical_search_with_mode(&docs, query, filter, limit, true),
+                    "lexical",
+                )
+            }
+        };
+        if hits.is_empty() && query_terms.len() > 1 {
+            retried_any = true;
+            let or_hits = match self
+                .cache
+                .search_with_mode(docs.clone(), &version, query, filter, false)
+                .await
+            {
+                Some(hits) => hits,
+                None => lexical_search_with_mode(&docs, query, filter, limit, false),
+            };
+            if !or_hits.is_empty() {
+                hits = or_hits;
+                engine = "index_or";
+            }
         }
+        let matched_terms = query_terms
+            .iter()
+            .filter(|term| {
+                hits.iter().any(|hit| {
+                    hit.matched_fields.iter().any(|field| field.contains(*term))
+                        || hit.excerpt.to_lowercase().contains(*term)
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        Ok(SessionSearchReport {
+            hits,
+            documents_scanned,
+            sessions_scanned,
+            engine,
+            index_error,
+            query_terms,
+            matched_terms,
+            retried_any,
+        })
     }
 }
 
@@ -367,6 +469,18 @@ impl SessionSearchCache {
         query: &str,
         filter: &SessionSearchFilter,
     ) -> Option<Vec<SessionSearchHit>> {
+        self.search_with_mode(docs, version, query, filter, true)
+            .await
+    }
+
+    pub async fn search_with_mode(
+        &self,
+        docs: Vec<SessionSearchDoc>,
+        version: &SessionCorpusVersion,
+        query: &str,
+        filter: &SessionSearchFilter,
+        conjunction: bool,
+    ) -> Option<Vec<SessionSearchHit>> {
         if query.trim().is_empty() {
             return None;
         }
@@ -397,7 +511,7 @@ impl SessionSearchCache {
         } else {
             cached.as_ref().expect("checked above").1.clone()
         };
-        match index.search(query, filter) {
+        match index.search(query, filter, conjunction) {
             Ok(hits) => Some(hits),
             Err(error) => {
                 warn!(
@@ -416,6 +530,16 @@ pub fn lexical_search(
     query: &str,
     filter: &SessionSearchFilter,
     limit: usize,
+) -> Vec<SessionSearchHit> {
+    lexical_search_with_mode(docs, query, filter, limit, true)
+}
+
+fn lexical_search_with_mode(
+    docs: &[SessionSearchDoc],
+    query: &str,
+    filter: &SessionSearchFilter,
+    limit: usize,
+    conjunction: bool,
 ) -> Vec<SessionSearchHit> {
     let terms: Vec<String> = query
         .split_whitespace()
@@ -443,27 +567,30 @@ pub fn lexical_search(
         }
         let lower = document.body.to_lowercase();
         let lower_title = document.title.to_lowercase();
-        let all_match = terms
-            .iter()
-            .all(|term| lower.contains(term.as_str()) || lower_title.contains(term.as_str()));
-        if !all_match {
+        let mut matched_terms: Vec<String> = Vec::new();
+        for term in &terms {
+            if lower.contains(term.as_str()) || lower_title.contains(term.as_str()) {
+                matched_terms.push(term.clone());
+            }
+        }
+        let matches = if conjunction {
+            matched_terms.len() == terms.len()
+        } else {
+            !matched_terms.is_empty()
+        };
+        if !matches {
             continue;
         }
         *session_hits += 1;
+        let matched_term_refs = matched_terms.iter().map(String::as_str).collect::<Vec<_>>();
         hits.push(SessionSearchHit {
             session_id: document.session_id,
             seq: document.seq,
             role: document.role.clone(),
             status: document.status.clone(),
             score: 0.0,
-            matched_fields: matched_fields(
-                document,
-                &terms.iter().map(String::as_str).collect::<Vec<_>>(),
-            ),
-            excerpt: excerpt_for(
-                &terms.iter().map(String::as_str).collect::<Vec<_>>(),
-                &document.body,
-            ),
+            matched_fields: matched_fields(document, &matched_term_refs),
+            excerpt: excerpt_for(&matched_term_refs, &document.body),
         });
         if hits.len() >= limit {
             break;
@@ -798,6 +925,73 @@ mod tests {
         let other_hits = hits.iter().filter(|hit| hit.session_id == other).count();
         assert_eq!(session_hits, MAX_HITS_PER_SESSION);
         assert_eq!(other_hits, 1);
+    }
+
+    #[tokio::test]
+    async fn search_report_reports_coverage_and_or_fallback() {
+        struct StaticBackend(Vec<SessionSearchDoc>);
+
+        #[async_trait::async_trait]
+        impl SessionSearchBackend for StaticBackend {
+            async fn search_corpus(&self) -> Result<(Vec<SessionSearchDoc>, SessionCorpusVersion)> {
+                Ok((
+                    self.0.clone(),
+                    SessionCorpusVersion {
+                        session_count: 1,
+                        max_updated_at: Some(Utc::now()),
+                        summaries_only: false,
+                    },
+                ))
+            }
+        }
+
+        let session = Uuid::new_v4();
+        let docs = vec![
+            summary_doc(session, "chat", "alpha", "alpha only"),
+            event_doc(session, 1, "user", "beta only"),
+        ];
+        let service = SessionSearchService::new(Arc::new(StaticBackend(docs)));
+        let report = service
+            .search_report("alpha beta", &SessionSearchFilter::default(), 10, true)
+            .await
+            .expect("search report");
+
+        assert_eq!(report.documents_scanned, 2);
+        assert_eq!(report.sessions_scanned, 1);
+        assert!(report.retried_any);
+        assert_eq!(report.engine, "index_or");
+        assert!(!report.hits.is_empty());
+        assert!(report.matched_terms.contains(&"alpha".to_string()));
+        assert!(report.matched_terms.contains(&"beta".to_string()));
+    }
+
+    #[tokio::test]
+    async fn search_report_reports_empty_corpus() {
+        struct EmptyBackend;
+
+        #[async_trait::async_trait]
+        impl SessionSearchBackend for EmptyBackend {
+            async fn search_corpus(&self) -> Result<(Vec<SessionSearchDoc>, SessionCorpusVersion)> {
+                Ok((
+                    Vec::new(),
+                    SessionCorpusVersion {
+                        session_count: 0,
+                        max_updated_at: None,
+                        summaries_only: false,
+                    },
+                ))
+            }
+        }
+
+        let service = SessionSearchService::new(Arc::new(EmptyBackend));
+        let report = service
+            .search_report("anything", &SessionSearchFilter::default(), 10, true)
+            .await
+            .expect("empty report");
+        assert_eq!(report.documents_scanned, 0);
+        assert_eq!(report.sessions_scanned, 0);
+        assert!(report.hits.is_empty());
+        assert!(report.index_error.is_none());
     }
 
     #[tokio::test]
