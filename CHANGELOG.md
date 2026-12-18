@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.47.0](https://github.com/nenjo-ai/nenjo/compare/v0.46.0...v0.47.0) - 2026-12-18
+
+### Fixed
+
+- *(harness,worker,platform)* complete harness audit remediation (third pass) ([#146](https://github.com/nenjo-ai/nenjo/pull/146))
+
+### Other
+
+- Finalized core feature improvements ([#56](https://github.com/nenjo-ai/nenjo/pull/56))
+
 ### Changed
 
 - Existing session transcripts, trace rows, and stream frames remain readable across the operation-id and task-session identity changes: legacy ability events without `operation_id`, legacy `message_compacted` trace phases, and legacy `MessageCompacted` stream frames are accepted, and task execution lookup falls back to historical `task_id`-keyed sessions.
