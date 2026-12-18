@@ -211,7 +211,15 @@ async fn file_session_runtime_persists_sessions_transcripts_and_traces() {
         .read_transcript(session_id, TranscriptQuery::default())
         .await
         .unwrap();
-    assert_eq!(transcript.len(), 1);
+    assert_eq!(transcript.len(), 2);
+    assert!(matches!(
+        transcript[0].payload,
+        SessionTranscriptEventPayload::SessionStarted { .. }
+    ));
+    assert!(matches!(
+        transcript[1].payload,
+        SessionTranscriptEventPayload::TurnCompleted { .. }
+    ));
 }
 
 #[tokio::test]
@@ -595,7 +603,9 @@ async fn search_corpus_truncates_to_the_most_recent_events_per_session() {
         .filter(|doc| doc.seq > 0)
         .map(|doc| doc.seq)
         .min();
-    assert_eq!(min_event_seq, Some((total - kept + 1) as u64));
+    // Seq 1 is the session's `SessionStarted` event; the seeded messages
+    // begin at seq 2, so the most recent `kept` events start at seq 12.
+    assert_eq!(min_event_seq, Some((total - kept + 2) as u64));
 
     let service = search_service(runtime);
     // A truncated event's unique token is gone from the corpus.
@@ -623,7 +633,7 @@ async fn search_corpus_truncates_to_the_most_recent_events_per_session() {
         .unwrap()
         .expect("index search");
     assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].seq, 505);
+    assert_eq!(hits[0].seq, 506);
     assert_eq!(hits[0].role, "user");
 
     // The first event was truncated, but its text survives in the session
