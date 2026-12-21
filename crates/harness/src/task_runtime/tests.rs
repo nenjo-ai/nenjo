@@ -192,7 +192,10 @@ async fn handled_executor_failure_is_persisted_as_failed() {
     let runtime = TaskRuntime::new(
         store,
         |_submission, _action, _cancellation| async {
-            Ok(TaskExecutorOutcome::Failed("expected failure".to_string()))
+            Ok(TaskExecutorOutcome::Failed {
+                error: "expected failure".to_string(),
+                terminal_reason: "internal".to_string(),
+            })
         },
         1,
     );
@@ -234,7 +237,8 @@ async fn handled_executor_failure_is_persisted_as_failed() {
     assert_eq!(
         failed.state,
         super::TaskExecutionState::Failed {
-            error: "expected failure".to_string()
+            error: "expected failure".to_string(),
+            terminal_reason: "internal".to_string(),
         }
     );
 }
@@ -399,14 +403,15 @@ async fn scheduled_next_run_at_advances_from_base_schedule_not_evaluation_time()
         },
         1,
     );
-    let mut due = schedule(TaskScheduleDefinition {
-        starts_at: "2020-10-01T12:00:00Z".parse().unwrap(),
+    let due = Utc::now() - chrono::Duration::hours(1);
+    let mut due_schedule = schedule(TaskScheduleDefinition {
+        starts_at: due,
         timezone: "UTC".to_string(),
         recurrence: TaskScheduleRecurrence::Daily { interval: 1 },
         end: TaskScheduleEnd::Never,
     });
-    due.next_run_at = "2020-10-02T12:00:00Z".parse().unwrap();
-    runtime.replace_schedules(vec![due]).await.unwrap();
+    due_schedule.next_run_at = due;
+    runtime.replace_schedules(vec![due_schedule]).await.unwrap();
     runtime.start().await.unwrap();
 
     let submission = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
@@ -420,17 +425,70 @@ async fn scheduled_next_run_at_advances_from_base_schedule_not_evaluation_time()
             next_run_at,
             ..
         } => {
-            assert_eq!(
-                scheduled_for,
-                "2020-10-02T12:00:00Z".parse::<DateTime<Utc>>().unwrap()
-            );
-            assert_eq!(
-                next_run_at,
-                Some("2020-10-03T12:00:00Z".parse::<DateTime<Utc>>().unwrap())
-            );
+            assert_eq!(scheduled_for, due);
+            assert_eq!(next_run_at, Some(due + chrono::Duration::days(1)));
         }
         other => panic!("expected scheduled trigger, got {other:?}"),
     }
+}
+
+#[cfg(feature = "local-runtime")]
+#[tokio::test]
+async fn missed_schedule_occurrences_are_recorded_before_the_latest_due_run() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(FileTaskRuntimeStore::open(dir.path().to_path_buf(), 10).unwrap());
+    let runtime = TaskRuntime::new(
+        store,
+        |_submission, _action, _cancellation| async { Ok(TaskExecutorOutcome::Completed) },
+        1,
+    );
+    let due = Utc::now() - chrono::Duration::days(2) - chrono::Duration::hours(1);
+    let mut due_schedule = schedule(TaskScheduleDefinition {
+        starts_at: due,
+        timezone: "UTC".to_string(),
+        recurrence: TaskScheduleRecurrence::Daily { interval: 1 },
+        end: TaskScheduleEnd::Never,
+    });
+    let schedule_id = due_schedule.id;
+    due_schedule.next_run_at = due;
+    runtime.replace_schedules(vec![due_schedule]).await.unwrap();
+    let mut events = runtime.events().await.unwrap();
+    runtime.start().await.unwrap();
+
+    let mut rejected = Vec::new();
+    let mut executed = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while rejected.len() < 2 || executed.is_none() {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for schedule events")
+            .expect("task runtime event stream");
+        let TaskTrigger::Schedule {
+            scheduled_for,
+            schedule_id: event_schedule_id,
+            ..
+        } = event.item.submission.trigger
+        else {
+            continue;
+        };
+        if event_schedule_id != schedule_id {
+            continue;
+        }
+        match event.item.state {
+            super::TaskExecutionState::Rejected { reason } => {
+                assert!(reason.contains("missed scheduled occurrence"));
+                rejected.push(scheduled_for);
+            }
+            super::TaskExecutionState::Queued if executed.is_none() => {
+                executed = Some(scheduled_for);
+            }
+            _ => {}
+        }
+    }
+    runtime.shutdown();
+
+    assert_eq!(rejected, vec![due, due + chrono::Duration::days(1)]);
+    assert_eq!(executed, Some(due + chrono::Duration::days(2)));
 }
 
 #[cfg(feature = "local-runtime")]

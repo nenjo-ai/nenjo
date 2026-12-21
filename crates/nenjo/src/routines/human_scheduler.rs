@@ -480,6 +480,14 @@ impl<'a> HumanReviewScheduler<'a> {
                     }
                     return true;
                 };
+                if result
+                    .data
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("skipped_lane")
+                {
+                    return true;
+                }
                 if !edge_condition_matches_result(edge.condition, result) {
                     return true;
                 }

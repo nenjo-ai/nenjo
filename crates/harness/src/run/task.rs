@@ -104,7 +104,7 @@ where
                     task_id: request.task_id,
                     status: SessionStatus::Active,
                     project: request.project.as_ref().map(ToString::to_string),
-                    agent: None,
+                    agent: Some(format!("routine:{routine}")),
                     routine: Some(routine.to_string()),
                     execution_run_id,
                     memory_namespace: memory_namespace.clone(),

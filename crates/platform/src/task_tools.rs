@@ -491,6 +491,8 @@ where
             created_at: record.created_at,
             updated_at: record.updated_at,
             completed_at: record.completed_at,
+            last_error_code: record.last_error_code,
+            last_error_summary: record.last_error_summary,
         })
     }
 
@@ -1256,6 +1258,8 @@ mod tests {
             "enabled": true,
             "last_run_at": "2026-08-28T20:00:00Z"
         });
+        task["last_error_code"] = json!("failed_before_start");
+        task["last_error_summary"] = json!("Task failed before execution started");
 
         let summaries = backend.task_summaries(json!([task.clone()])).unwrap();
         assert_eq!(
@@ -1283,6 +1287,11 @@ mod tests {
         );
         assert_eq!(value["task"]["created_at"], "2026-07-17T00:00:00Z");
         assert_eq!(value["task"]["updated_at"], "2026-07-17T01:00:00Z");
+        assert_eq!(value["task"]["last_error_code"], "failed_before_start");
+        assert_eq!(
+            value["task"]["last_error_summary"],
+            "Task failed before execution started"
+        );
         assert_eq!(value["task"]["schedule"]["enabled"], true);
         assert_eq!(
             value["task"]["schedule"]["starts_at"],

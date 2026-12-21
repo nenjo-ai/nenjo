@@ -211,7 +211,12 @@ pub(crate) fn task_runtime_response(event: TaskRuntimeEvent) -> Response {
         TaskExecutionState::Running => WireTaskExecutionState::Running,
         TaskExecutionState::WaitingForHuman => WireTaskExecutionState::WaitingForHuman,
         TaskExecutionState::Completed => WireTaskExecutionState::Completed,
-        TaskExecutionState::Failed { error } => WireTaskExecutionState::Failed { error },
+        TaskExecutionState::Failed {
+            error,
+            terminal_reason,
+        } => WireTaskExecutionState::Failed {
+            error: wire_task_failure_error(&error, &terminal_reason),
+        },
         TaskExecutionState::Cancelled => WireTaskExecutionState::Cancelled,
         TaskExecutionState::Rejected { reason } => WireTaskExecutionState::Rejected { reason },
     };
@@ -242,6 +247,14 @@ pub(crate) fn task_runtime_response(event: TaskRuntimeEvent) -> Response {
     }
 }
 
+fn wire_task_failure_error(error: &str, terminal_reason: &str) -> String {
+    let reason = terminal_reason.trim();
+    if reason.is_empty() || error.starts_with(&format!("{reason}: ")) {
+        return error.to_string();
+    }
+    format!("{reason}: {error}")
+}
+
 /// Map a durable inbox item's lifecycle into the watch state vocabulary.
 pub(crate) fn task_execution_watch_state(state: &TaskExecutionState) -> TaskExecutionWatchState {
     match state {
@@ -249,7 +262,7 @@ pub(crate) fn task_execution_watch_state(state: &TaskExecutionState) -> TaskExec
         TaskExecutionState::Running => TaskExecutionWatchState::Running,
         TaskExecutionState::WaitingForHuman => TaskExecutionWatchState::WaitingForHuman,
         TaskExecutionState::Completed => TaskExecutionWatchState::Completed,
-        TaskExecutionState::Failed { error } => TaskExecutionWatchState::Failed {
+        TaskExecutionState::Failed { error, .. } => TaskExecutionWatchState::Failed {
             error: error.clone(),
         },
         TaskExecutionState::Cancelled => TaskExecutionWatchState::Cancelled,
@@ -703,6 +716,7 @@ mod tests {
         assert_eq!(
             update(TaskExecutionState::Failed {
                 error: "provider timeout".to_string(),
+                terminal_reason: "model_provider_error".to_string(),
             })
             .state,
             TaskExecutionWatchState::Failed {
@@ -722,6 +736,22 @@ mod tests {
                 reason: "overlapping execution".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn failed_runtime_state_encodes_the_terminal_reason_prefix() {
+        let event = runtime_event(TaskExecutionState::Failed {
+            error: "provider returned 500".to_string(),
+            terminal_reason: "model_provider_error".to_string(),
+        });
+        let Response::TaskExecutionState {
+            state: WireTaskExecutionState::Failed { error },
+            ..
+        } = super::task_runtime_response(event)
+        else {
+            panic!("expected task execution state response");
+        };
+        assert_eq!(error, "model_provider_error: provider returned 500");
     }
 
     #[test]

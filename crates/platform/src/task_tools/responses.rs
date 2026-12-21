@@ -69,6 +69,10 @@ pub struct TaskDocument {
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error_summary: Option<String>,
 }
 
 /// Declarative schedule state returned with a detailed task document.
@@ -137,6 +141,10 @@ pub(super) struct PlatformTaskRecord {
     pub created_at: String,
     pub updated_at: String,
     pub completed_at: Option<String>,
+    #[serde(default)]
+    pub last_error_code: Option<String>,
+    #[serde(default)]
+    pub last_error_summary: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

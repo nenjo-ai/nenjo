@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Failed task executions carry a structured terminal reason, missed schedule occurrences are recorded as explicit execution history rows, and task records retain `last_error_summary`.
+- Routine lanes that never start because worker capacity admission fails are skipped instead of failing the whole routine; step sessions record the queue wait duration and capacity.
+- Routine-triggered sessions use a `routine:<slug>` attribution, and legacy null-agent task sessions are backfilled on recovery.
+- Waiting sessions expire to `cancelled` with a `parked_timeout` reason, and `session_list(status=waiting)` reports waiting age and reason.
+
 ## [0.47.0](https://github.com/nenjo-ai/nenjo/compare/v0.46.0...v0.47.0) - 2026-12-18
 
 ### Fixed

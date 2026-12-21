@@ -15,7 +15,7 @@ use nenjo_sessions::{
     TraceEvent, TraceStore, TranscriptQuery, TranscriptState, TranscriptStore,
 };
 use tokio::sync::{Mutex, OwnedMutexGuard};
-use tracing::warn;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use super::event_store::FileSessionStores;
@@ -646,10 +646,135 @@ impl FileSessionRuntime {
         Ok(())
     }
 
+    /// Backfill agent attribution on legacy task session rows where the routine
+    /// identity is known.
+    pub fn backfill_task_session_agents(&self) -> Result<usize> {
+        const MAX_CAS_RETRIES: usize = 8;
+
+        let mut updated = 0;
+        for original in self.records.list()? {
+            if original.kind != SessionKind::Task || original.agent.is_some() {
+                continue;
+            }
+            let routine = original.routine.clone().or_else(|| {
+                original
+                    .metadata
+                    .get("routine_slug")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
+            let agent = routine.map(|slug| format!("routine:{slug}")).or_else(|| {
+                original
+                    .metadata
+                    .get("agent_slug")
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
+            let Some(agent) = agent else {
+                continue;
+            };
+
+            let mut current = original;
+            for _ in 0..MAX_CAS_RETRIES {
+                if current.kind != SessionKind::Task || current.agent.is_some() {
+                    break;
+                }
+                let mut next = current.clone();
+                next.agent = Some(agent.clone());
+                next.version += 1;
+                if self
+                    .records
+                    .compare_and_swap(current.session_id, current.version, &next)?
+                {
+                    updated += 1;
+                    break;
+                }
+                let Some(latest) = self.records.get(current.session_id)? else {
+                    break;
+                };
+                current = latest;
+            }
+        }
+        Ok(updated)
+    }
+
+    /// Cancel waiting sessions that were never resumed before `max_age`.
+    pub async fn expire_waiting_sessions(&self, max_age: std::time::Duration) -> Result<usize> {
+        const MAX_CAS_RETRIES: usize = 8;
+
+        let max_age =
+            chrono::Duration::from_std(max_age).unwrap_or_else(|_| chrono::Duration::days(365_000));
+        let now = Utc::now();
+        let mut expired = 0;
+        for original in self.records.list()? {
+            if original.status != SessionStatus::Waiting
+                || now.signed_duration_since(original.updated_at) < max_age
+            {
+                continue;
+            }
+            let summary = format!(
+                "waiting session expired after {} seconds without resume (parked_timeout)",
+                max_age.num_seconds()
+            );
+            let mut current = original;
+            let mut transitioned = false;
+            for _ in 0..MAX_CAS_RETRIES {
+                if current.status != SessionStatus::Waiting {
+                    break;
+                }
+                let mut next = current.clone();
+                next.status = SessionStatus::Cancelled;
+                next.version += 1;
+                next.updated_at = now;
+                next.completed_at = Some(now);
+                next.lease = SessionLease::default();
+                next.summary.last_error_code = Some("parked_timeout".to_string());
+                next.summary.last_error_summary = Some(SessionSummary::bounded(
+                    &summary,
+                    SessionSummary::ERROR_SUMMARY_MAX_CHARS,
+                ));
+                if self
+                    .records
+                    .compare_and_swap(current.session_id, current.version, &next)?
+                {
+                    transitioned = true;
+                    expired += 1;
+                    break;
+                }
+                let Some(latest) = self.records.get(current.session_id)? else {
+                    break;
+                };
+                current = latest;
+            }
+            if transitioned {
+                let _ = self
+                    .append_transcript_record(SessionTranscriptAppend {
+                        session_id: current.session_id,
+                        turn_id: None,
+                        payload: SessionTranscriptEventPayload::TurnInterrupted {
+                            reason: summary.clone(),
+                        },
+                        transcript_state: TranscriptState::Clean,
+                    })
+                    .await;
+            }
+        }
+        Ok(expired)
+    }
+
     pub async fn recover_reconcilable_sessions(
         &self,
         handler: &(dyn SessionRecoveryHandler + Send + Sync),
     ) -> Result<()> {
+        match self.backfill_task_session_agents() {
+            Ok(updated) if updated > 0 => {
+                info!(updated, "Backfilled task session agent attribution");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(%error, "Failed to backfill task session agent attribution");
+            }
+        }
         for record in self.records.list()? {
             if let Err(error) = self.recover_record(record.clone(), handler).await {
                 warn!(session_id = %record.session_id, error = %error, "Failed to recover persisted session");
@@ -1674,6 +1799,81 @@ mod tests {
                 .join("traces")
                 .join(format!("{session_id}.jsonl"))
                 .exists()
+        );
+    }
+
+    #[tokio::test]
+    async fn backfills_routine_agent_identity_on_legacy_task_sessions() {
+        let dir = tempdir().unwrap();
+        let stores = FileSessionStores::new(dir.path());
+        let records = stores.records.clone();
+        let runtime = FileSessionRuntime::with_host(stores, "test");
+        let session_id = Uuid::new_v4();
+        let mut record = test_record(session_id, SessionStatus::Completed);
+        record.routine = Some("pre-open".to_string());
+        record.metadata = serde_json::json!({"source": "harness_task"});
+        records.put(&record).unwrap();
+
+        assert_eq!(runtime.backfill_task_session_agents().unwrap(), 1);
+        assert_eq!(
+            records.get(session_id).unwrap().unwrap().agent.as_deref(),
+            Some("routine:pre-open")
+        );
+        assert_eq!(runtime.backfill_task_session_agents().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_waiting_sessions_become_cancelled_with_parked_timeout() {
+        let dir = tempdir().unwrap();
+        let stores = FileSessionStores::new(dir.path());
+        let records = stores.records.clone();
+        let runtime = FileSessionRuntime::with_host(stores, "test");
+        let expired_id = Uuid::new_v4();
+        let recent_id = Uuid::new_v4();
+        for (session_id, age) in [
+            (expired_id, chrono::Duration::hours(25)),
+            (recent_id, chrono::Duration::minutes(5)),
+        ] {
+            let mut record = test_record(session_id, SessionStatus::Waiting);
+            record.updated_at = Utc::now() - age;
+            record.summary.last_progress_message =
+                Some("recoverable from persisted session state".to_string());
+            records.put(&record).unwrap();
+        }
+
+        assert_eq!(
+            runtime
+                .expire_waiting_sessions(Duration::from_secs(24 * 60 * 60))
+                .await
+                .unwrap(),
+            1
+        );
+
+        let expired = records.get(expired_id).unwrap().unwrap();
+        assert_eq!(expired.status, SessionStatus::Cancelled);
+        assert!(expired.completed_at.is_some());
+        assert_eq!(
+            expired.summary.last_error_code.as_deref(),
+            Some("parked_timeout")
+        );
+        assert!(
+            expired
+                .summary
+                .last_error_summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains("parked_timeout"))
+        );
+        let transcript = runtime
+            .read_transcript(expired_id, TranscriptQuery::default())
+            .await
+            .unwrap();
+        assert!(matches!(
+            transcript.last().map(|event| &event.payload),
+            Some(SessionTranscriptEventPayload::TurnInterrupted { .. })
+        ));
+        assert_eq!(
+            records.get(recent_id).unwrap().unwrap().status,
+            SessionStatus::Waiting
         );
     }
 }

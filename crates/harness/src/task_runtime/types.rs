@@ -79,9 +79,14 @@ pub enum TaskExecutionState {
     Running,
     WaitingForHuman,
     Completed,
-    Failed { error: String },
+    Failed {
+        error: String,
+        terminal_reason: String,
+    },
     Cancelled,
-    Rejected { reason: String },
+    Rejected {
+        reason: String,
+    },
 }
 
 /// Terminal result returned by a host task executor.
@@ -91,7 +96,10 @@ pub enum TaskExecutionState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskExecutorOutcome {
     Completed,
-    Failed(String),
+    Failed {
+        error: String,
+        terminal_reason: String,
+    },
     Cancelled,
     WaitingForHuman,
 }

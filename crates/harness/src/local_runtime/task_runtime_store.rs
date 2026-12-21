@@ -277,7 +277,13 @@ impl TaskRuntimeStore for FileTaskRuntimeStore {
             );
         }
         match &mut state {
-            TaskExecutionState::Failed { error } => truncate(error, 500),
+            TaskExecutionState::Failed {
+                error,
+                terminal_reason,
+            } => {
+                truncate(error, 500);
+                truncate(terminal_reason, 120);
+            }
             TaskExecutionState::Rejected { reason } => truncate(reason, 500),
             TaskExecutionState::Queued
             | TaskExecutionState::Running

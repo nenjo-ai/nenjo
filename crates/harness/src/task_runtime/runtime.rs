@@ -289,9 +289,8 @@ where
         for schedule in self.inner.store.schedules().await? {
             let schedule_id = schedule.id;
             let task_id = schedule.task_id;
-            let occurrence = match Self::prepare_schedule(schedule, now) {
-                Ok(Some(occurrence)) => occurrence,
-                Ok(None) => continue,
+            let occurrences = match Self::prepare_schedules(schedule, now) {
+                Ok(occurrences) => occurrences,
                 Err(error) => {
                     warn!(
                         %schedule_id,
@@ -302,54 +301,81 @@ where
                     continue;
                 }
             };
-            self.materialize_schedule(occurrence).await?;
+            for occurrence in occurrences {
+                self.materialize_schedule(occurrence).await?;
+            }
         }
         Ok(())
     }
 
-    fn prepare_schedule(
+    fn prepare_schedules(
         schedule: TaskSchedule,
         now: DateTime<Utc>,
-    ) -> Result<Option<PreparedScheduleOccurrence>> {
+    ) -> Result<Vec<PreparedScheduleOccurrence>> {
+        const MAX_CATCH_UP_OCCURRENCES: usize = 512;
+
         if !schedule.enabled || schedule.next_run_at > now {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let scheduled_for = schedule.next_run_at;
-        let next_run_at = schedule
-            .definition
-            .next_after(scheduled_for, schedule.occurrence_count.saturating_add(1))
-            .context("evaluate task schedule definition")?;
         let timezone: chrono_tz::Tz = schedule
             .definition
             .timezone
             .parse()
             .context("task schedule has an invalid organization timezone")?;
-        let execution_run_id =
-            uuid::Uuid::new_v5(&schedule.id, scheduled_for.to_rfc3339().as_bytes());
-        let submission = TaskSubmission {
-            requested_by: schedule.authorized_by,
-            task_id: schedule.task_id,
-            execution_run_id,
-            project: schedule.project.clone(),
-            target: schedule.target.clone(),
-            content: schedule.content.clone(),
-            trigger: TaskTrigger::Schedule {
+        let mut due = Vec::new();
+        let mut scheduled_for = schedule.next_run_at;
+        let mut occurrence_count = schedule.occurrence_count;
+        loop {
+            let next_run_at = schedule
+                .definition
+                .next_after(scheduled_for, occurrence_count.saturating_add(1))
+                .context("evaluate task schedule definition")?;
+            due.push((scheduled_for, next_run_at));
+            let Some(next) = next_run_at else {
+                break;
+            };
+            if next > now || due.len() >= MAX_CATCH_UP_OCCURRENCES {
+                break;
+            }
+            scheduled_for = next;
+            occurrence_count = occurrence_count.saturating_add(1);
+        }
+
+        let last_index = due.len().saturating_sub(1);
+        let mut occurrences = Vec::with_capacity(due.len());
+        for (index, (scheduled_for, next_run_at)) in due.into_iter().enumerate() {
+            let execution_run_id =
+                uuid::Uuid::new_v5(&schedule.id, scheduled_for.to_rfc3339().as_bytes());
+            let submission = TaskSubmission {
+                requested_by: schedule.authorized_by,
+                task_id: schedule.task_id,
+                execution_run_id,
+                project: schedule.project.clone(),
+                target: schedule.target.clone(),
+                content: schedule.content.clone(),
+                trigger: TaskTrigger::Schedule {
+                    schedule_id: schedule.id,
+                    scheduled_for,
+                    next_run_at,
+                    assignment_revision: schedule.revision.clone(),
+                },
+                timezone,
+            };
+            let item = TaskInboxItem::queued(submission, now);
+            let rejection = if index < last_index {
+                Some("missed scheduled occurrence (misfire policy run_once)".to_string())
+            } else {
+                (!schedule.runnable).then(|| "task is not runnable".to_string())
+            };
+            occurrences.push(PreparedScheduleOccurrence {
                 schedule_id: schedule.id,
                 scheduled_for,
                 next_run_at,
-                assignment_revision: schedule.revision.clone(),
-            },
-            timezone,
-        };
-        let item = TaskInboxItem::queued(submission, now);
-        let rejection = (!schedule.runnable).then(|| "task is not runnable".to_string());
-        Ok(Some(PreparedScheduleOccurrence {
-            schedule_id: schedule.id,
-            scheduled_for,
-            next_run_at,
-            item,
-            rejection,
-        }))
+                item,
+                rejection,
+            });
+        }
+        Ok(occurrences)
     }
 
     async fn materialize_schedule(&self, occurrence: PreparedScheduleOccurrence) -> Result<()> {
@@ -382,12 +408,23 @@ where
 fn state_from_executor_result(result: Result<TaskExecutorOutcome>) -> TaskExecutionState {
     match result {
         Ok(TaskExecutorOutcome::Completed) => TaskExecutionState::Completed,
-        Ok(TaskExecutorOutcome::Failed(error)) => TaskExecutionState::Failed { error },
+        Ok(TaskExecutorOutcome::Failed {
+            error,
+            terminal_reason,
+        }) => TaskExecutionState::Failed {
+            error,
+            terminal_reason,
+        },
         Ok(TaskExecutorOutcome::Cancelled) => TaskExecutionState::Cancelled,
         Ok(TaskExecutorOutcome::WaitingForHuman) => TaskExecutionState::WaitingForHuman,
-        Err(error) => TaskExecutionState::Failed {
-            error: error_chain(&error),
-        },
+        Err(error) => {
+            let error = error_chain(&error);
+            let terminal_reason = crate::task_session::classify_failure(&error, true).to_string();
+            TaskExecutionState::Failed {
+                error,
+                terminal_reason,
+            }
+        }
     }
 }
 

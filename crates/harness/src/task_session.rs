@@ -98,7 +98,14 @@ pub fn session_failed_events(
 /// mid-run failure.
 pub fn classify_failure(message: &str, has_turn_activity: bool) -> &'static str {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("budget") || lower.contains("max_tokens") || lower.contains("token limit") {
+    if lower.contains("queue deadline exceeded") {
+        "queue_timeout"
+    } else if lower.contains("queue is full") {
+        "queue_full"
+    } else if lower.contains("budget")
+        || lower.contains("max_tokens")
+        || lower.contains("token limit")
+    {
         "budget_exhausted"
     } else if lower.contains("provider")
         || lower.contains("openai")
@@ -204,6 +211,16 @@ pub enum SessionUpsertMode {
     Spawn,
 }
 
+/// Resolve the session attribution for a task execution.
+///
+/// Routine runs have no single assigned agent at the task level, so they use a
+/// stable system identity that remains filterable through `session_list`.
+pub fn task_session_agent(agent_slug: Option<&str>, routine_slug: Option<&str>) -> Option<String> {
+    agent_slug
+        .map(ToString::to_string)
+        .or_else(|| routine_slug.map(|slug| format!("routine:{slug}")))
+}
+
 /// Persist the canonical task session shape through the configured runtime.
 pub async fn upsert_task_session<P, SessionRt>(
     harness: &Harness<P, SessionRt>,
@@ -223,7 +240,7 @@ where
         task_id: params.task_id,
         status: params.status,
         project: (!project_slug.is_empty()).then(|| project_slug.to_string()),
-        agent: agent_slug.map(ToString::to_string),
+        agent: task_session_agent(agent_slug, routine_slug),
         routine: routine_slug.map(ToString::to_string),
         execution_run_id: params.execution_run_id,
         memory_namespace: params.memory_namespace.map(ToOwned::to_owned),
@@ -341,6 +358,41 @@ pub fn record_routine_step_turn_event<P, SessionRt>(
         events.push(routine_step_session_upsert_event(params));
     }
     events.extend(session_runtime_events_from_turn_event(&context, event));
+    harness.sessions().record_events_best_effort(
+        params.step_run_id,
+        SessionOwnerKind::Task,
+        events,
+    );
+}
+
+/// Build terminal failure events for a routine-step session, optionally
+/// creating the session record for a lane that failed before its first turn.
+pub fn routine_step_failure_events(
+    params: &RoutineStepSessionRecord<'_>,
+    include_upsert: bool,
+    code: &str,
+    summary: &str,
+) -> Vec<SessionRuntimeEvent> {
+    let mut events = Vec::new();
+    if include_upsert {
+        events.push(routine_step_session_upsert_event(params));
+    }
+    events.extend(session_failed_events(params.step_run_id, code, summary));
+    events
+}
+
+/// Mark a routine-step session failed with its structured reason and summary.
+pub async fn fail_routine_step_session<P, SessionRt>(
+    harness: &Harness<P, SessionRt>,
+    params: &RoutineStepSessionRecord<'_>,
+    include_upsert: bool,
+    error: &str,
+) where
+    P: ProviderRuntime,
+    SessionRt: nenjo_sessions::SessionRuntime + 'static,
+{
+    let code = failure_code(&harness.sessions(), params.step_run_id, error).await;
+    let events = routine_step_failure_events(params, include_upsert, code, error);
     harness.sessions().record_events_best_effort(
         params.step_run_id,
         SessionOwnerKind::Task,
@@ -467,14 +519,15 @@ mod tests {
     use nenjo_sessions::{
         SessionKind, SessionLease, SessionLeaseGrant, SessionLeaseRequest, SessionRecord,
         SessionRefs, SessionRuntime, SessionRuntimeEvent, SessionStatus, SessionSummary,
-        SessionTranscriptEvent, SessionTranscriptEventPayload, SessionWriteOutcome,
-        TranscriptQuery,
+        SessionTerminal, SessionTranscriptAppend, SessionTranscriptEvent,
+        SessionTranscriptEventPayload, SessionWriteOutcome, TranscriptQuery,
     };
     use uuid::Uuid;
 
     use super::{
         RoutineStepSessionRecord, TaskSessionUpsert, classify_failure, failure_code,
-        routine_step_session_upsert_event, task_session_for_execution, task_session_upsert_event,
+        routine_step_failure_events, routine_step_session_upsert_event, task_session_agent,
+        task_session_for_execution, task_session_upsert_event,
     };
 
     fn session_record(
@@ -705,6 +758,20 @@ mod tests {
         assert_eq!(classify_failure("boom", false), "failed_before_start");
         assert_eq!(classify_failure("boom", true), "internal");
         assert_eq!(
+            classify_failure(
+                "root executions: queue deadline exceeded after 300 seconds (capacity 5, waited 300038ms)",
+                true
+            ),
+            "queue_timeout"
+        );
+        assert_eq!(
+            classify_failure(
+                "root executions: queue is full (maximum 8 waiting requests)",
+                true
+            ),
+            "queue_full"
+        );
+        assert_eq!(
             classify_failure("model provider returned 500", true),
             "model_provider_error"
         );
@@ -783,5 +850,54 @@ mod tests {
         );
         assert_eq!(upsert.metadata["step_run_id"], step_run_id.to_string());
         assert_eq!(upsert.metadata["step_slug"], "agent_step");
+    }
+
+    #[test]
+    fn routine_run_sessions_receive_a_filterable_system_agent_identity() {
+        assert_eq!(
+            task_session_agent(None, Some("pre-open")).as_deref(),
+            Some("routine:pre-open")
+        );
+        assert_eq!(
+            task_session_agent(Some("analyst"), Some("pre-open")).as_deref(),
+            Some("analyst")
+        );
+    }
+
+    #[test]
+    fn routine_step_failure_events_carry_the_structured_reason_and_summary() {
+        let event = routine_step_failure_events(
+            &RoutineStepSessionRecord {
+                parent_task_id: Uuid::new_v4(),
+                step_run_id: Uuid::new_v4(),
+                step_slug: "research_edgar",
+                step_name: "Research EDGAR",
+                project_slug: "demo",
+                routine_slug: Some("daily"),
+                execution_run_id: Uuid::new_v4(),
+                agent_slug: Some("analyst"),
+                agent_name: Some("Analyst"),
+                memory_namespace: None,
+            },
+            false,
+            "queue_timeout",
+            "root executions: queue deadline exceeded after 300 seconds (capacity 5, waited 300038ms)",
+        );
+        assert!(matches!(
+            event[0],
+            SessionRuntimeEvent::TranscriptAppend(SessionTranscriptAppend {
+                payload: SessionTranscriptEventPayload::SessionFailed { ref code, ref summary },
+                ..
+            }) if code == "queue_timeout" && summary.contains("capacity 5")
+        ));
+        assert!(matches!(
+            event[1],
+            SessionRuntimeEvent::Terminal(SessionTerminal {
+                status: SessionStatus::Failed,
+                ref reason_code,
+                ref reason_summary,
+                ..
+            }) if reason_code == "queue_timeout" && reason_summary.contains("waited 300038ms")
+        ));
     }
 }

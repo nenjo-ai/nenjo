@@ -19,8 +19,15 @@ use super::execution::{current_root_id, emit_capacity};
 pub enum AdmissionError {
     #[error("{pool}: queue is full (maximum {limit} waiting requests)")]
     QueueFull { pool: String, limit: usize },
-    #[error("{pool}: queue deadline exceeded after {seconds} seconds")]
-    QueueTimeout { pool: String, seconds: u64 },
+    #[error(
+        "{pool}: queue deadline exceeded after {seconds} seconds (capacity {limit}, waited {waited_ms}ms)"
+    )]
+    QueueTimeout {
+        pool: String,
+        seconds: u64,
+        limit: usize,
+        waited_ms: u64,
+    },
 }
 
 /// A bounded pool that rotates among roots when granting queued requests.
@@ -166,6 +173,8 @@ impl AdmissionPool {
             .map_err(|_| AdmissionError::QueueTimeout {
                 pool: self.0.name.clone(),
                 seconds: self.0.timeout.as_secs(),
+                limit: self.0.limit,
+                waited_ms: u64::try_from(queued_at.elapsed().as_millis()).unwrap_or(u64::MAX),
             })?;
         if queued {
             emit_capacity(crate::TurnEvent::ResourceCapacityAcquired {
@@ -251,10 +260,10 @@ mod tests {
     async fn queue_deadline_removes_waiter() {
         let pool = pool(1);
         let held = pool.acquire().await.unwrap();
-        assert!(matches!(
-            pool.acquire().await,
-            Err(AdmissionError::QueueTimeout { .. })
-        ));
+        let error = pool.acquire().await.unwrap_err();
+        assert!(matches!(error, AdmissionError::QueueTimeout { .. }));
+        assert!(error.to_string().contains("capacity 1"));
+        assert!(error.to_string().contains("waited"));
         assert_eq!(pool.0.state.lock().waiters.len(), 1);
         drop(held);
         pool.acquire().await.unwrap();

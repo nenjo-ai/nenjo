@@ -214,6 +214,20 @@ where
             )
             .await?;
             let result = execution.result;
+            if execution.status == StepExecutionStatus::SkippedCapacity {
+                warn!(
+                    step = %slug,
+                    error = %result.output,
+                    "Skipping routine lane that never started due to capacity admission failure"
+                );
+                state
+                    .metrics
+                    .record_step(&slug, result.input_tokens, result.output_tokens);
+                scheduler.complete_step(&slug, result.clone(), Vec::new())?;
+                state.record_step_result(slug.clone(), result);
+                scheduler.set_metrics(state.metrics.clone());
+                continue;
+            }
             if execution.status == StepExecutionStatus::ExecutionFailed {
                 return Ok(RoutineExecutionOutcome::Failed(RoutineFailure {
                     code: "step_execution_failed".to_string(),
@@ -397,6 +411,15 @@ where
             scheduled.remove(&step.slug);
             last_result = step_result.clone();
 
+            if step_status == StepExecutionStatus::SkippedCapacity {
+                warn!(
+                    step = %step.name,
+                    error = %step_result.output,
+                    "Skipping routine lane that never started due to capacity admission failure"
+                );
+                continue;
+            }
+
             if step_status == StepExecutionStatus::ExecutionFailed {
                 debug!(
                     step = %step.name,
@@ -516,6 +539,7 @@ struct StepExecution {
 enum StepExecutionStatus {
     Completed,
     ExecutionFailed,
+    SkippedCapacity,
 }
 
 async fn execute_scheduled_step<P>(
@@ -573,6 +597,7 @@ where
         Err(e) => {
             let error_msg = format!("{e:#}");
             warn!(step = %step.name, error = %error_msg, "Step failed");
+            let skipped_capacity = is_capacity_admission_failure(&error_msg);
 
             let _ = events_tx.send(RoutineEvent::StepFailed {
                 step_slug: step.slug.clone(),
@@ -586,15 +611,26 @@ where
             (
                 StepResult {
                     passed: false,
-                    output: error_msg,
-                    data: serde_json::json!({
-                        "reason": "execution_error",
-                    }),
+                    output: error_msg.clone(),
+                    data: if skipped_capacity {
+                        serde_json::json!({
+                            "reason": "skipped_lane",
+                            "error": error_msg,
+                        })
+                    } else {
+                        serde_json::json!({
+                            "reason": "execution_error",
+                        })
+                    },
                     step_slug: step.slug.clone(),
                     step_name: step.name.clone(),
                     ..Default::default()
                 },
-                StepExecutionStatus::ExecutionFailed,
+                if skipped_capacity {
+                    StepExecutionStatus::SkippedCapacity
+                } else {
+                    StepExecutionStatus::ExecutionFailed
+                },
             )
         }
     };
@@ -775,6 +811,9 @@ fn target_is_ready(
             }
             return Ok(false);
         };
+        if result_skipped_lane(source_result) {
+            continue;
+        }
         if !completed.contains(&edge.source_step) {
             return Ok(false);
         }
@@ -830,6 +869,19 @@ fn validate_retry_policy(
             })?;
     }
     Ok(())
+}
+
+fn is_capacity_admission_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("queue deadline exceeded") || lower.contains("queue is full")
+}
+
+fn result_skipped_lane(result: &StepResult) -> bool {
+    result
+        .data
+        .get("reason")
+        .and_then(serde_json::Value::as_str)
+        == Some("skipped_lane")
 }
 
 fn edge_key(edge: &RoutineEdgeManifest) -> String {
@@ -1183,6 +1235,93 @@ fn attach_location(mut run: AgentRun, state: &RoutineState) -> AgentRun {
 mod tests {
     use super::*;
     use crate::routines::{GateRetryLimit, RoutineExecutionConfig};
+
+    #[test]
+    fn skipped_lane_does_not_block_downstream_join_readiness() {
+        use std::collections::{HashMap, HashSet};
+
+        use crate::manifest::{
+            RoutineEdgeCondition, RoutineEdgeManifest, RoutineStepManifest, RoutineStepType,
+        };
+        use crate::routines::types::{RoutineInput, RoutineState};
+
+        let routine_slug = crate::Slug::derive("demo");
+        let left_slug = crate::Slug::derive("left");
+        let right_slug = crate::Slug::derive("right");
+        let join_slug = crate::Slug::derive("join");
+        let step = |slug: crate::Slug, step_type: RoutineStepType| RoutineStepManifest {
+            slug,
+            routine: routine_slug.clone(),
+            name: "step".to_string(),
+            step_type,
+            council: None,
+            agent: None,
+            config: serde_json::json!({}),
+            order_index: 0,
+        };
+        let edge =
+            |source_step: crate::Slug, condition: RoutineEdgeCondition| RoutineEdgeManifest {
+                routine: routine_slug.clone(),
+                source_step,
+                target_step: join_slug.clone(),
+                condition,
+                purpose: None,
+                handoff_instructions: None,
+                handoff_schema: None,
+                max_retries: None,
+            };
+        let left_edge = edge(left_slug.clone(), RoutineEdgeCondition::Always);
+        let right_edge = edge(right_slug.clone(), RoutineEdgeCondition::OnPass);
+        let incoming = HashMap::from([(
+            join_slug.clone(),
+            vec![left_edge.clone(), right_edge.clone()],
+        )]);
+        let mut state = RoutineState::new(RoutineInput::new("task", "instructions"));
+        state.record_step_result(
+            left_slug.clone(),
+            StepResult {
+                passed: false,
+                data: serde_json::json!({"reason": "skipped_lane"}),
+                ..Default::default()
+            },
+        );
+        state.record_step_result(
+            right_slug.clone(),
+            StepResult {
+                passed: true,
+                data: serde_json::json!({}),
+                ..Default::default()
+            },
+        );
+        let completed = HashSet::from([left_slug.clone(), right_slug.clone()]);
+        let traversed = HashSet::from([edge_key(&right_edge)]);
+        let steps = HashMap::from([
+            (left_slug.clone(), step(left_slug, RoutineStepType::Agent)),
+            (right_slug.clone(), step(right_slug, RoutineStepType::Agent)),
+            (
+                join_slug.clone(),
+                step(join_slug.clone(), RoutineStepType::Terminal),
+            ),
+        ]);
+
+        assert!(
+            target_is_ready(
+                &join_slug, &incoming, &completed, &traversed, &state, &steps
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn capacity_admission_failures_are_detected_for_lane_skip() {
+        assert!(is_capacity_admission_failure(
+            "root executions: queue deadline exceeded after 300 seconds (capacity 5, waited 300038ms)"
+        ));
+        assert!(is_capacity_admission_failure(
+            "root executions: queue is full (maximum 8 waiting requests)"
+        ));
+        assert!(!is_capacity_admission_failure("model returned 500"));
+    }
 
     #[test]
     fn retry_override_above_worker_ceiling_is_rejected_before_execution() {

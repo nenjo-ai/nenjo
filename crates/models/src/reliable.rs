@@ -16,8 +16,15 @@ use std::time::Duration;
 pub enum ProviderAdmissionError {
     #[error("{pool}: queue is full (maximum {limit} waiting requests)")]
     QueueFull { pool: String, limit: usize },
-    #[error("{pool}: queue deadline exceeded after {seconds} seconds")]
-    QueueTimeout { pool: String, seconds: u64 },
+    #[error(
+        "{pool}: queue deadline exceeded after {seconds} seconds (capacity {limit}, waited {waited_ms}ms)"
+    )]
+    QueueTimeout {
+        pool: String,
+        seconds: u64,
+        limit: usize,
+        waited_ms: u64,
+    },
 }
 
 /// Check if an error is non-retryable (client errors that won't resolve with retries).

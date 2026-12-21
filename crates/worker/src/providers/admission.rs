@@ -29,9 +29,18 @@ impl AdmissionControlledProvider {
             AdmissionError::QueueFull { pool, limit } => {
                 ProviderAdmissionError::QueueFull { pool, limit }.into()
             }
-            AdmissionError::QueueTimeout { pool, seconds } => {
-                ProviderAdmissionError::QueueTimeout { pool, seconds }.into()
+            AdmissionError::QueueTimeout {
+                pool,
+                seconds,
+                limit,
+                waited_ms,
+            } => ProviderAdmissionError::QueueTimeout {
+                pool,
+                seconds,
+                limit,
+                waited_ms,
             }
+            .into(),
         })
     }
 

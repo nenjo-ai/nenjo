@@ -717,6 +717,32 @@ impl SecureEnvelopeCodec {
             }
         })
     }
+
+    fn redact_task_failure(error: &str) -> String {
+        const TERMINAL_REASONS: &[&str] = &[
+            "failed_before_start",
+            "model_provider_error",
+            "budget_exhausted",
+            "internal",
+            "queue_timeout",
+            "queue_full",
+            "worktree_setup_failed",
+            "execution_already_active",
+            "task_already_active",
+            "failed",
+            "previously_failed",
+            "task_execution_failed",
+        ];
+        if TERMINAL_REASONS.contains(&error.trim()) {
+            return error.trim().to_string();
+        }
+        if let Some((reason, _)) = error.split_once(": ")
+            && TERMINAL_REASONS.contains(&reason.trim())
+        {
+            return format!("{}: Execution failed", reason.trim());
+        }
+        "Execution failed".to_string()
+    }
 }
 
 #[async_trait]
@@ -1149,8 +1175,7 @@ impl EnvelopeCodec for SecureEnvelopeCodec {
                 let state = match state {
                     nenjo_events::TaskExecutionState::Failed { error } => {
                         nenjo_events::TaskExecutionState::Failed {
-                            error: Self::redact_error_text(Some(error), "Execution failed")
-                                .expect("present error remains present"),
+                            error: Self::redact_task_failure(&error),
                         }
                     }
                     nenjo_events::TaskExecutionState::Rejected { reason } => {
@@ -1251,6 +1276,22 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn task_failure_redaction_preserves_only_the_structured_reason() {
+        assert_eq!(
+            SecureEnvelopeCodec::redact_task_failure("model_provider_error: secret provider body"),
+            "model_provider_error: Execution failed"
+        );
+        assert_eq!(
+            SecureEnvelopeCodec::redact_task_failure("secret provider body"),
+            "Execution failed"
+        );
+        assert_eq!(
+            SecureEnvelopeCodec::redact_task_failure("queue_timeout"),
+            "queue_timeout"
+        );
     }
 
     #[tokio::test]
