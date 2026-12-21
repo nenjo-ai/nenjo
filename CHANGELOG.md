@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.47.1](https://github.com/nenjo-ai/nenjo/compare/v0.47.0...v0.47.1) - 2026-12-21
+
+### Fixed
+
+- *(task-runtime)* anchor schedules to base slots and isolate invalid schedules ([#148](https://github.com/nenjo-ai/nenjo/pull/148))
+
+### Other
+
+- Finalized core feature improvements ([#56](https://github.com/nenjo-ai/nenjo/pull/56))
+
 ## [0.47.0](https://github.com/nenjo-ai/nenjo/compare/v0.46.0...v0.47.0) - 2026-12-18
 
 ### Fixed
