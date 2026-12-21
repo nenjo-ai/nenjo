@@ -287,10 +287,13 @@ impl WorkerRuntime {
     pub(crate) async fn prepare_task_schedules(
         &self,
         schedules: Vec<TaskScheduleAssignment>,
-    ) -> Result<(
-        Vec<TaskScheduleAssignment>,
-        Vec<nenjo_harness::task_runtime::TaskSchedule>,
-    )> {
+    ) -> std::result::Result<
+        (
+            Vec<TaskScheduleAssignment>,
+            Vec<nenjo_harness::task_runtime::TaskSchedule>,
+        ),
+        crate::task_runtime_adapter::TaskSchedulePrepareError,
+    > {
         crate::task_runtime_adapter::prepare_task_schedules(&self.auth_provider, schedules).await
     }
 

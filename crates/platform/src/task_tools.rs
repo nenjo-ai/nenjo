@@ -1334,10 +1334,16 @@ mod tests {
         );
 
         record.next_run_at = "2026-12-10T07:45:".to_string();
-        assert!(
-            task_schedule_document(&record).is_err(),
-            "malformed schedule timestamps must be rejected instead of relayed"
-        );
+        let error = task_schedule_document(&record).unwrap_err();
+        assert!(error.to_string().contains("next_run_at"));
+
+        record.next_run_at = "2026-12-11T13:45:00Z".to_string();
+        record.last_run_at = Some("2026-12-10T07:45:".to_string());
+        let error = task_schedule_document(&record).unwrap_err();
+        assert!(error.to_string().contains("last_run_at"));
+
+        record.last_run_at = None;
+        assert_eq!(task_schedule_document(&record).unwrap().last_run_at, None);
     }
 
     #[test]

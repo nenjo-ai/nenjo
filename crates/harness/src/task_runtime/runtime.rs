@@ -40,6 +40,14 @@ struct TaskRuntimeInner<S, Execute> {
     started: AtomicBool,
 }
 
+struct PreparedScheduleOccurrence {
+    schedule_id: uuid::Uuid,
+    scheduled_for: DateTime<Utc>,
+    next_run_at: Option<DateTime<Utc>>,
+    item: TaskInboxItem,
+    rejection: Option<String>,
+}
+
 impl<S, Execute> Clone for TaskRuntime<S, Execute> {
     fn clone(&self) -> Self {
         Self {
@@ -281,27 +289,41 @@ where
         for schedule in self.inner.store.schedules().await? {
             let schedule_id = schedule.id;
             let task_id = schedule.task_id;
-            if let Err(error) = self.evaluate_schedule(schedule, now).await {
-                warn!(
-                    %schedule_id,
-                    %task_id,
-                    %error,
-                    "Skipping task schedule after evaluation error"
-                );
-            }
+            let occurrence = match Self::prepare_schedule(schedule, now) {
+                Ok(Some(occurrence)) => occurrence,
+                Ok(None) => continue,
+                Err(error) => {
+                    warn!(
+                        %schedule_id,
+                        %task_id,
+                        %error,
+                        "Skipping invalid task schedule"
+                    );
+                    continue;
+                }
+            };
+            self.materialize_schedule(occurrence).await?;
         }
         Ok(())
     }
 
-    async fn evaluate_schedule(&self, schedule: TaskSchedule, now: DateTime<Utc>) -> Result<()> {
+    fn prepare_schedule(
+        schedule: TaskSchedule,
+        now: DateTime<Utc>,
+    ) -> Result<Option<PreparedScheduleOccurrence>> {
         if !schedule.enabled || schedule.next_run_at > now {
-            return Ok(());
+            return Ok(None);
         }
         let scheduled_for = schedule.next_run_at;
         let next_run_at = schedule
             .definition
             .next_after(scheduled_for, schedule.occurrence_count.saturating_add(1))
             .context("evaluate task schedule definition")?;
+        let timezone: chrono_tz::Tz = schedule
+            .definition
+            .timezone
+            .parse()
+            .context("task schedule has an invalid organization timezone")?;
         let execution_run_id =
             uuid::Uuid::new_v5(&schedule.id, scheduled_for.to_rfc3339().as_bytes());
         let submission = TaskSubmission {
@@ -317,18 +339,30 @@ where
                 next_run_at,
                 assignment_revision: schedule.revision.clone(),
             },
-            timezone: schedule
-                .definition
-                .timezone
-                .parse()
-                .context("task schedule has an invalid organization timezone")?,
+            timezone,
         };
         let item = TaskInboxItem::queued(submission, now);
         let rejection = (!schedule.runnable).then(|| "task is not runnable".to_string());
+        Ok(Some(PreparedScheduleOccurrence {
+            schedule_id: schedule.id,
+            scheduled_for,
+            next_run_at,
+            item,
+            rejection,
+        }))
+    }
+
+    async fn materialize_schedule(&self, occurrence: PreparedScheduleOccurrence) -> Result<()> {
         match self
             .inner
             .store
-            .materialize_occurrence(schedule.id, scheduled_for, next_run_at, item, rejection)
+            .materialize_occurrence(
+                occurrence.schedule_id,
+                occurrence.scheduled_for,
+                occurrence.next_run_at,
+                occurrence.item,
+                occurrence.rejection,
+            )
             .await?
         {
             OccurrenceOutcome::Enqueued(item) => {

@@ -1,12 +1,14 @@
+use std::future::Future;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use dashmap::DashMap;
 use nenjo_eventbus::ReceivedEnvelope;
-use nenjo_events::{Command, Response, StreamEvent};
+use nenjo_events::{Command, Response, StreamEvent, TaskScheduleAssignment};
 use nenjo_harness::local_runtime::FileTaskRuntimeStore;
-use nenjo_harness::{EnqueueOutcome, TaskRuntime};
+use nenjo_harness::{EnqueueOutcome, TaskRuntime, TaskSchedule};
 use nenjo_secure_envelope::{DecodingError, ReceivedInput, SecureEnvelopeBus};
 use serde_json::json;
 use thiserror::Error;
@@ -16,8 +18,8 @@ use uuid::Uuid;
 
 use crate::runtime::WorkerRuntime;
 use crate::task_runtime_adapter::{
-    PendingTaskArtifacts, TaskRuntimeWatchLookup, WorkerTaskExecutor, persist_schedule_cache,
-    task_execution_update, task_runtime_responses, task_submission,
+    PendingTaskArtifacts, TaskRuntimeWatchLookup, TaskSchedulePrepareError, WorkerTaskExecutor,
+    persist_schedule_cache, task_execution_update, task_runtime_responses, task_submission,
 };
 
 #[derive(Debug, Clone)]
@@ -145,6 +147,44 @@ fn log_join_result(task: &'static str, result: std::result::Result<(), tokio::ta
             error!(task, error = %error, "Worker background task failed");
         }
     }
+}
+
+#[derive(Debug)]
+enum TaskScheduleSyncOutcome {
+    Applied,
+    Rejected(anyhow::Error),
+    Retry(anyhow::Error),
+}
+
+async fn apply_task_schedule_sync<F, Fut>(
+    prepared: std::result::Result<
+        (Vec<TaskScheduleAssignment>, Vec<TaskSchedule>),
+        TaskSchedulePrepareError,
+    >,
+    cache_path: &Path,
+    cron_capable: bool,
+    replace_schedules: F,
+) -> TaskScheduleSyncOutcome
+where
+    F: FnOnce(Vec<TaskSchedule>) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let (hydrated, active_schedules) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) if error.is_retryable() => {
+            return TaskScheduleSyncOutcome::Retry(anyhow::Error::new(error));
+        }
+        Err(error) => {
+            return TaskScheduleSyncOutcome::Rejected(anyhow::Error::new(error));
+        }
+    };
+    if let Err(error) = persist_schedule_cache(cache_path, &hydrated) {
+        return TaskScheduleSyncOutcome::Retry(error.context("persist task schedule cache"));
+    }
+    if cron_capable && let Err(error) = replace_schedules(active_schedules).await {
+        return TaskScheduleSyncOutcome::Retry(error.context("activate task schedules"));
+    }
+    TaskScheduleSyncOutcome::Applied
 }
 
 #[derive(Debug, Clone)]
@@ -382,22 +422,24 @@ where
         .await
     {
         Ok((hydrated_assignments, schedules)) => {
-            if let Err(error) = persist_schedule_cache(&schedule_cache_path, &hydrated_assignments)
-            {
-                warn!(%error, "Failed to persist cached task schedules");
-            }
+            persist_schedule_cache(&schedule_cache_path, &hydrated_assignments)
+                .context("persist cached task schedules")?;
             let active = if cron_capable { schedules } else { Vec::new() };
-            if let Err(error) = task_runtime.replace_schedules(active).await {
-                warn!(%error, "Failed to activate cached task schedules");
-            }
+            task_runtime
+                .replace_schedules(active)
+                .await
+                .context("activate cached task schedules")?;
         }
         Err(error) => {
             warn!(
                 %error,
                 "Keeping existing task schedules because the cached snapshot failed validation"
             );
-            if !cron_capable && let Err(error) = task_runtime.replace_schedules(Vec::new()).await {
-                warn!(%error, "Failed to clear task schedules for non-cron worker");
+            if !cron_capable {
+                task_runtime
+                    .replace_schedules(Vec::new())
+                    .await
+                    .context("clear task schedules for non-cron worker")?;
             }
         }
     }
@@ -520,37 +562,26 @@ where
                     continue;
                 }
                 if let Command::TaskSchedulesSync { schedules } = command {
-                    match runtime.prepare_task_schedules(schedules).await {
-                        Ok((hydrated_assignments, active_schedules)) => {
-                            if let Err(error) =
-                                persist_schedule_cache(&schedule_cache_path, &hydrated_assignments)
-                            {
-                                warn!(%error, "Failed to persist task schedule cache");
-                            }
-                            if cron_capable {
-                                match task_runtime.replace_schedules(active_schedules).await {
-                                    Ok(()) => ack_received_envelope(
-                                        ack,
-                                        message_id,
-                                        "task_schedules_cached",
-                                    ),
-                                    Err(error) => {
-                                        seen_message_ids.remove(&message_id);
-                                        warn!(
-                                            %error,
-                                            "Failed to activate task schedules; leaving delivery unacknowledged"
-                                        );
-                                    }
-                                }
-                            } else {
-                                ack_received_envelope(ack, message_id, "task_schedules_cached");
-                            }
+                    let outcome = apply_task_schedule_sync(
+                        runtime.prepare_task_schedules(schedules).await,
+                        &schedule_cache_path,
+                        cron_capable,
+                        |active_schedules| task_runtime.replace_schedules(active_schedules),
+                    )
+                    .await;
+                    match outcome {
+                        TaskScheduleSyncOutcome::Applied => {
+                            ack_received_envelope(ack, message_id, "task_schedules_cached");
                         }
-                        Err(error) => {
+                        TaskScheduleSyncOutcome::Rejected(error) => {
+                            ack_received_envelope(ack, message_id, "invalid_task_schedules");
+                            warn!(%error, "Rejecting invalid task schedule snapshot");
+                        }
+                        TaskScheduleSyncOutcome::Retry(error) => {
                             seen_message_ids.remove(&message_id);
                             warn!(
                                 %error,
-                                "Keeping existing task schedules because the incoming snapshot failed validation"
+                                "Failed to apply task schedule snapshot; leaving delivery unacknowledged"
                             );
                         }
                     }
@@ -694,9 +725,97 @@ mod tests {
     use dashmap::DashMap;
     use uuid::Uuid;
 
-    use nenjo_events::Response;
+    use nenjo_events::{
+        Response, TaskExecutionTarget, TaskScheduleAssignment, TaskScheduleDefinition,
+        TaskScheduleEnd, TaskScheduleRecurrence,
+    };
 
-    use super::{ResponseSender, SEEN_MESSAGE_TTL, SeenMessageIds, mark_message_seen};
+    use super::{
+        ResponseSender, SEEN_MESSAGE_TTL, SeenMessageIds, TaskSchedulePrepareError,
+        TaskScheduleSyncOutcome, apply_task_schedule_sync, mark_message_seen,
+    };
+
+    fn schedule_assignment() -> TaskScheduleAssignment {
+        TaskScheduleAssignment {
+            id: Uuid::new_v4(),
+            task_id: Uuid::new_v4(),
+            authorized_by_user_id: Uuid::new_v4(),
+            definition: TaskScheduleDefinition {
+                starts_at: "2026-07-17T12:00:00Z".parse().unwrap(),
+                timezone: "UTC".to_string(),
+                recurrence: TaskScheduleRecurrence::Daily { interval: 1 },
+                end: TaskScheduleEnd::Never,
+            },
+            occurrence_count: 0,
+            next_run_at: "2026-07-18T12:00:00Z".to_string(),
+            enabled: true,
+            project: None,
+            target: TaskExecutionTarget::agent("coder"),
+            payload: None,
+            encrypted_payload: None,
+            runnable: true,
+            updated_at: "2026-07-17T12:00:00Z".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_schedule_snapshot_is_rejected_without_changing_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("task_schedules.json");
+        std::fs::write(&cache_path, b"existing").unwrap();
+
+        let outcome = apply_task_schedule_sync(
+            Err(TaskSchedulePrepareError::Invalid(anyhow::anyhow!(
+                "invalid task schedule definition"
+            ))),
+            &cache_path,
+            true,
+            |_| async { Ok::<(), anyhow::Error>(()) },
+        )
+        .await;
+
+        assert!(matches!(outcome, TaskScheduleSyncOutcome::Rejected(_)));
+        assert_eq!(std::fs::read(&cache_path).unwrap(), b"existing");
+    }
+
+    #[tokio::test]
+    async fn cache_persistence_failure_keeps_snapshot_unacknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("task_schedules.json");
+        std::fs::write(&cache_path, b"existing").unwrap();
+        std::fs::create_dir_all(cache_path.with_extension("json.tmp")).unwrap();
+
+        let outcome = apply_task_schedule_sync(
+            Ok((vec![schedule_assignment()], Vec::new())),
+            &cache_path,
+            true,
+            |_| async { Ok::<(), anyhow::Error>(()) },
+        )
+        .await;
+
+        assert!(matches!(outcome, TaskScheduleSyncOutcome::Retry(_)));
+        assert_eq!(std::fs::read(&cache_path).unwrap(), b"existing");
+    }
+
+    #[tokio::test]
+    async fn retryable_schedule_hydration_failure_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("task_schedules.json");
+        std::fs::write(&cache_path, b"existing").unwrap();
+
+        let outcome = apply_task_schedule_sync(
+            Err(TaskSchedulePrepareError::Retryable(anyhow::anyhow!(
+                "temporary decrypt failure"
+            ))),
+            &cache_path,
+            true,
+            |_| async { Ok::<(), anyhow::Error>(()) },
+        )
+        .await;
+
+        assert!(matches!(outcome, TaskScheduleSyncOutcome::Retry(_)));
+        assert_eq!(std::fs::read(&cache_path).unwrap(), b"existing");
+    }
 
     #[test]
     fn response_queue_applies_bounded_backpressure() {
