@@ -85,6 +85,19 @@ pub(crate) async fn hydrate_task_schedule(
     Ok(schedule)
 }
 
+/// Hydrate and validate a complete schedule snapshot before replacing local state.
+pub(crate) async fn prepare_task_schedules(
+    auth_provider: &WorkerAuthProvider,
+    schedules: Vec<TaskScheduleAssignment>,
+) -> Result<(Vec<TaskScheduleAssignment>, Vec<TaskSchedule>)> {
+    let mut hydrated = Vec::with_capacity(schedules.len());
+    for schedule in schedules {
+        hydrated.push(hydrate_task_schedule(auth_provider, schedule).await?);
+    }
+    let active = task_schedules(hydrated.clone())?;
+    Ok((hydrated, active))
+}
+
 /// Persist a hydrated plaintext assignment snapshot for offline restoration.
 pub(crate) fn persist_schedule_cache(
     path: &Path,
@@ -109,6 +122,10 @@ pub(crate) fn task_schedule(schedule: TaskScheduleAssignment) -> Result<TaskSche
     let payload = schedule
         .payload
         .context("scheduled task is missing hydrated content")?;
+    schedule
+        .definition
+        .validate()
+        .context("scheduled task has an invalid definition")?;
     Ok(TaskSchedule {
         id: schedule.id,
         task_id: schedule.task_id,
@@ -125,6 +142,10 @@ pub(crate) fn task_schedule(schedule: TaskScheduleAssignment) -> Result<TaskSche
         content: task_content(payload),
         revision: schedule.updated_at,
     })
+}
+
+fn task_schedules(schedules: Vec<TaskScheduleAssignment>) -> Result<Vec<TaskSchedule>> {
+    schedules.into_iter().map(task_schedule).collect()
 }
 
 fn task_content(payload: nenjo_events::TaskExecuteContent) -> TaskContent {
@@ -378,7 +399,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        PendingTaskArtifacts, persist_schedule_cache, task_runtime_responses, task_submission,
+        PendingTaskArtifacts, persist_schedule_cache, prepare_task_schedules,
+        task_runtime_responses, task_schedule, task_submission,
     };
     use crate::event_bridge::{ExecutionTaskArtifactsResponse, execution_task_artifacts_response};
 
@@ -485,6 +507,37 @@ mod tests {
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(value[0]["payload"]["instructions"], "stored as plain JSON");
         assert!(value[0].get("encrypted_payload").is_none());
+    }
+
+    #[test]
+    fn task_schedule_rejects_invalid_definition() {
+        let mut schedule = schedule_assignment();
+        schedule.definition.timezone = "Not/AZone".to_string();
+        let error = task_schedule(schedule).unwrap_err();
+        assert!(error.to_string().contains("invalid definition"));
+    }
+
+    #[tokio::test]
+    async fn schedule_hydration_is_all_or_nothing() {
+        let dir = tempdir().unwrap();
+        let provider =
+            crate::crypto::WorkerAuthProvider::load_or_create(dir.path().join("crypto")).unwrap();
+        let mut invalid = schedule_assignment();
+        invalid.encrypted_payload = Some(EncryptedPayload {
+            account_id: Uuid::new_v4(),
+            encryption_scope: Some("org".to_string()),
+            object_id: Uuid::new_v4(),
+            object_type: "task_content".to_string(),
+            algorithm: "xchacha20poly1305".to_string(),
+            key_version: 1,
+            nonce: "nonce".to_string(),
+            ciphertext: "ciphertext".to_string(),
+        });
+
+        let error = prepare_task_schedules(&provider, vec![schedule_assignment(), invalid])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("ciphertext identity is invalid"));
     }
 
     #[test]

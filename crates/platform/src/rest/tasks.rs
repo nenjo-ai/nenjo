@@ -126,6 +126,7 @@ fn schedule() -> serde_json::Value {
                     },
                     "starts_at": {
                         "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?$",
                         "description": "Local wall-clock start in timezone, formatted as YYYY-MM-DDTHH:MM:SS without a UTC offset."
                     },
                     "timezone": {

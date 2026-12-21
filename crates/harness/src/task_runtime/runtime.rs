@@ -19,7 +19,7 @@ use super::store::{
 };
 use super::types::{
     TaskExecutionState, TaskExecutorOutcome, TaskInboxAction, TaskInboxItem, TaskRuntimeEvent,
-    TaskSubmission, TaskTrigger,
+    TaskSchedule, TaskSubmission, TaskTrigger,
 };
 
 /// Durable inbox, shared concurrency gate, and local schedule coordinator.
@@ -279,53 +279,67 @@ where
 
     async fn evaluate_schedules(&self, now: DateTime<Utc>) -> Result<()> {
         for schedule in self.inner.store.schedules().await? {
-            if !schedule.enabled || schedule.next_run_at > now {
-                continue;
+            let schedule_id = schedule.id;
+            let task_id = schedule.task_id;
+            if let Err(error) = self.evaluate_schedule(schedule, now).await {
+                warn!(
+                    %schedule_id,
+                    %task_id,
+                    %error,
+                    "Skipping task schedule after evaluation error"
+                );
             }
-            let scheduled_for = schedule.next_run_at;
-            let next_run_at = schedule
+        }
+        Ok(())
+    }
+
+    async fn evaluate_schedule(&self, schedule: TaskSchedule, now: DateTime<Utc>) -> Result<()> {
+        if !schedule.enabled || schedule.next_run_at > now {
+            return Ok(());
+        }
+        let scheduled_for = schedule.next_run_at;
+        let next_run_at = schedule
+            .definition
+            .next_after(scheduled_for, schedule.occurrence_count.saturating_add(1))
+            .context("evaluate task schedule definition")?;
+        let execution_run_id =
+            uuid::Uuid::new_v5(&schedule.id, scheduled_for.to_rfc3339().as_bytes());
+        let submission = TaskSubmission {
+            requested_by: schedule.authorized_by,
+            task_id: schedule.task_id,
+            execution_run_id,
+            project: schedule.project.clone(),
+            target: schedule.target.clone(),
+            content: schedule.content.clone(),
+            trigger: TaskTrigger::Schedule {
+                schedule_id: schedule.id,
+                scheduled_for,
+                next_run_at,
+                assignment_revision: schedule.revision.clone(),
+            },
+            timezone: schedule
                 .definition
-                .next_after(now, schedule.occurrence_count.saturating_add(1))
-                .context("evaluate task schedule definition")?;
-            let execution_run_id =
-                uuid::Uuid::new_v5(&schedule.id, scheduled_for.to_rfc3339().as_bytes());
-            let submission = TaskSubmission {
-                requested_by: schedule.authorized_by,
-                task_id: schedule.task_id,
-                execution_run_id,
-                project: schedule.project.clone(),
-                target: schedule.target.clone(),
-                content: schedule.content.clone(),
-                trigger: TaskTrigger::Schedule {
-                    schedule_id: schedule.id,
-                    scheduled_for,
-                    next_run_at,
-                    assignment_revision: schedule.revision.clone(),
-                },
-                timezone: schedule
-                    .definition
-                    .timezone
-                    .parse()
-                    .context("task schedule has an invalid organization timezone")?,
-            };
-            let item = TaskInboxItem::queued(submission, now);
-            let rejection = (!schedule.runnable).then(|| "task is not runnable".to_string());
-            match self
-                .inner
-                .store
-                .materialize_occurrence(schedule.id, scheduled_for, next_run_at, item, rejection)
-                .await?
-            {
-                OccurrenceOutcome::Enqueued(item) => {
-                    self.emit(item.as_ref().clone());
-                    self.inner
-                        .dispatch_tx
-                        .send(*item)
-                        .map_err(|_| anyhow!("task runtime is stopped"))?;
-                }
-                OccurrenceOutcome::Rejected(item) => self.emit(*item),
-                OccurrenceOutcome::Duplicate | OccurrenceOutcome::Stale => {}
+                .timezone
+                .parse()
+                .context("task schedule has an invalid organization timezone")?,
+        };
+        let item = TaskInboxItem::queued(submission, now);
+        let rejection = (!schedule.runnable).then(|| "task is not runnable".to_string());
+        match self
+            .inner
+            .store
+            .materialize_occurrence(schedule.id, scheduled_for, next_run_at, item, rejection)
+            .await?
+        {
+            OccurrenceOutcome::Enqueued(item) => {
+                self.emit(item.as_ref().clone());
+                self.inner
+                    .dispatch_tx
+                    .send(*item)
+                    .map_err(|_| anyhow!("task runtime is stopped"))?;
             }
+            OccurrenceOutcome::Rejected(item) => self.emit(*item),
+            OccurrenceOutcome::Duplicate | OccurrenceOutcome::Stale => {}
         }
         Ok(())
     }

@@ -75,7 +75,7 @@ pub struct TaskDocument {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskScheduleDocument {
     pub enabled: bool,
-    /// Local wall-clock start in `timezone`, formatted without a UTC offset.
+    /// RFC3339 start timestamp in `timezone`, including its UTC offset.
     pub starts_at: String,
     pub timezone: String,
     pub recurrence: TaskScheduleRecurrence,

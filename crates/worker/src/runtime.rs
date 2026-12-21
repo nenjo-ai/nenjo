@@ -283,12 +283,15 @@ impl WorkerRuntime {
         self.config.manifests_dir.join("task_schedules.json")
     }
 
-    /// Decrypt the instructions of a cached schedule without requiring the platform.
-    pub(crate) async fn hydrate_task_schedule(
+    /// Validate and hydrate a complete schedule snapshot without partial activation.
+    pub(crate) async fn prepare_task_schedules(
         &self,
-        schedule: TaskScheduleAssignment,
-    ) -> Result<TaskScheduleAssignment> {
-        crate::task_runtime_adapter::hydrate_task_schedule(&self.auth_provider, schedule).await
+        schedules: Vec<TaskScheduleAssignment>,
+    ) -> Result<(
+        Vec<TaskScheduleAssignment>,
+        Vec<nenjo_harness::task_runtime::TaskSchedule>,
+    )> {
+        crate::task_runtime_adapter::prepare_task_schedules(&self.auth_provider, schedules).await
     }
 
     pub(crate) fn cancel_active_executions(&self) {

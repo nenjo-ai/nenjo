@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::runtime::WorkerRuntime;
 use crate::task_runtime_adapter::{
     PendingTaskArtifacts, TaskRuntimeWatchLookup, WorkerTaskExecutor, persist_schedule_cache,
-    task_execution_update, task_runtime_responses, task_schedule, task_submission,
+    task_execution_update, task_runtime_responses, task_submission,
 };
 
 #[derive(Debug, Clone)]
@@ -377,27 +377,29 @@ where
     );
     let cron_capable = capabilities.contains(&nenjo_events::Capability::Cron);
     let schedule_cache_path = runtime.task_schedule_cache_path();
-    let mut cached_schedules = Vec::new();
-    for assignment in runtime.cached_task_schedules() {
-        match runtime.hydrate_task_schedule(assignment).await {
-            Ok(assignment) => cached_schedules.push(assignment),
-            Err(error) => warn!(%error, "Ignoring task schedule that could not be decrypted"),
-        }
-    }
-    persist_schedule_cache(&schedule_cache_path, &cached_schedules)?;
-    if cron_capable {
-        let mut schedules = Vec::new();
-        for assignment in cached_schedules {
-            match task_schedule(assignment) {
-                Ok(schedule) => schedules.push(schedule),
-                Err(error) => warn!(%error, "Ignoring invalid cached task schedule"),
+    match runtime
+        .prepare_task_schedules(runtime.cached_task_schedules())
+        .await
+    {
+        Ok((hydrated_assignments, schedules)) => {
+            if let Err(error) = persist_schedule_cache(&schedule_cache_path, &hydrated_assignments)
+            {
+                warn!(%error, "Failed to persist cached task schedules");
+            }
+            let active = if cron_capable { schedules } else { Vec::new() };
+            if let Err(error) = task_runtime.replace_schedules(active).await {
+                warn!(%error, "Failed to activate cached task schedules");
             }
         }
-        task_runtime.replace_schedules(schedules).await?;
-    } else {
-        // Schedule snapshots remain in the manifest cache on every worker, but
-        // only a worker holding the exclusive cron capability activates them.
-        task_runtime.replace_schedules(Vec::new()).await?;
+        Err(error) => {
+            warn!(
+                %error,
+                "Keeping existing task schedules because the cached snapshot failed validation"
+            );
+            if !cron_capable && let Err(error) = task_runtime.replace_schedules(Vec::new()).await {
+                warn!(%error, "Failed to clear task schedules for non-cron worker");
+            }
+        }
     }
     let mut task_events = task_runtime.events().await?;
     let task_event_sender = system_response_tx.clone();
@@ -518,27 +520,40 @@ where
                     continue;
                 }
                 if let Command::TaskSchedulesSync { schedules } = command {
-                    let mut hydrated_assignments = Vec::new();
-                    for assignment in schedules {
-                        match runtime.hydrate_task_schedule(assignment).await {
-                            Ok(assignment) => hydrated_assignments.push(assignment),
-                            Err(error) => {
-                                warn!(%error, "Ignoring task schedule that could not be decrypted");
+                    match runtime.prepare_task_schedules(schedules).await {
+                        Ok((hydrated_assignments, active_schedules)) => {
+                            if let Err(error) =
+                                persist_schedule_cache(&schedule_cache_path, &hydrated_assignments)
+                            {
+                                warn!(%error, "Failed to persist task schedule cache");
+                            }
+                            if cron_capable {
+                                match task_runtime.replace_schedules(active_schedules).await {
+                                    Ok(()) => ack_received_envelope(
+                                        ack,
+                                        message_id,
+                                        "task_schedules_cached",
+                                    ),
+                                    Err(error) => {
+                                        seen_message_ids.remove(&message_id);
+                                        warn!(
+                                            %error,
+                                            "Failed to activate task schedules; leaving delivery unacknowledged"
+                                        );
+                                    }
+                                }
+                            } else {
+                                ack_received_envelope(ack, message_id, "task_schedules_cached");
                             }
                         }
-                    }
-                    persist_schedule_cache(&schedule_cache_path, &hydrated_assignments)?;
-                    if cron_capable {
-                        let mut hydrated = Vec::new();
-                        for assignment in hydrated_assignments {
-                            match task_schedule(assignment) {
-                                Ok(schedule) => hydrated.push(schedule),
-                                Err(error) => warn!(%error, "Ignoring invalid task schedule"),
-                            }
+                        Err(error) => {
+                            seen_message_ids.remove(&message_id);
+                            warn!(
+                                %error,
+                                "Keeping existing task schedules because the incoming snapshot failed validation"
+                            );
                         }
-                        task_runtime.replace_schedules(hydrated).await?;
                     }
-                    ack_received_envelope(ack, message_id, "task_schedules_cached");
                     continue;
                 }
                 if let Command::ExecutionCancel { execution_run_id } = command {
