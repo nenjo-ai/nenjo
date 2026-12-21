@@ -20,7 +20,7 @@ use nenjo_harness::events::HarnessEvent;
 use nenjo_harness::registry::{ActiveExecution, ExecutionKind, ExecutionRegistry};
 use nenjo_harness::request::TaskRequest;
 use nenjo_harness::task_session::{
-    RoutineStepSessionRecord, SessionUpsertMode, TaskSessionRecord, classify_failure,
+    RoutineStepSessionRecord, SessionUpsertMode, TaskSessionRecord, failure_code,
     record_routine_step_turn_event, task_memory_namespace, task_session_for_execution,
     transition_routine_step_session, transition_task_session, update_task_checkpoint,
     upsert_task_session,
@@ -502,7 +502,7 @@ where
                     &pslug,
                     aname.as_deref(),
                     agent_slug.as_ref().map(|slug| slug.as_str()),
-                    SessionUpsertMode::Spawn,
+                    SessionUpsertMode::Await,
                 )
                 .await?;
                 remove_active_execution_if_current(&harness.executions(), task_id, registry_token);
@@ -645,6 +645,11 @@ where
                 warn!(error = %e, branch = %wt.branch, "Failed to clean up worktree");
             }
         }
+        let error = outcome
+            .error
+            .clone()
+            .unwrap_or_else(|| "task execution failed".to_string());
+        let error_code = failure_code(&harness.sessions(), execution_run_id, &error).await;
         let failed_session = TaskSessionRecord {
             session_id: execution_run_id,
             task_id,
@@ -652,11 +657,8 @@ where
             execution_run_id,
             status: SessionStatus::Failed,
             title: Some(title),
-            error_code: Some(classify_failure(
-                outcome.error.as_deref().unwrap_or(""),
-                true,
-            )),
-            error_summary: outcome.error.as_deref(),
+            error_code: Some(error_code),
+            error_summary: Some(error.as_str()),
         };
         upsert_task_session(
             harness,
@@ -665,16 +667,12 @@ where
             &pslug,
             aname.as_deref(),
             agent_slug.as_ref().map(|slug| slug.as_str()),
-            SessionUpsertMode::Spawn,
+            SessionUpsertMode::Await,
         )
         .await?;
         if let (Some(repo_dir), Some(git_lock)) = (repo_dir.as_ref(), git_lock.as_ref()) {
             evict_git_lock(&git_locks, repo_dir, git_lock);
         }
-        let error = outcome
-            .error
-            .clone()
-            .unwrap_or_else(|| "task execution failed".to_string());
         return Ok(task_execution_result(
             execution_run_id,
             task_id,
@@ -752,6 +750,16 @@ where
         }
     }
 
+    let final_error = (final_status == SessionStatus::Failed).then(|| {
+        outcome
+            .error
+            .clone()
+            .unwrap_or_else(|| "task execution failed".to_string())
+    });
+    let final_error_code = match final_error.as_deref() {
+        Some(error) => Some(failure_code(&harness.sessions(), execution_run_id, error).await),
+        None => None,
+    };
     let final_session = TaskSessionRecord {
         session_id: execution_run_id,
         task_id,
@@ -759,11 +767,8 @@ where
         execution_run_id,
         status: final_status,
         title: Some(title),
-        error_code: (final_status == SessionStatus::Failed)
-            .then(|| classify_failure(outcome.error.as_deref().unwrap_or(""), true)),
-        error_summary: (final_status == SessionStatus::Failed)
-            .then_some(outcome.error.as_deref())
-            .flatten(),
+        error_code: final_error_code,
+        error_summary: final_error.as_deref(),
     };
     upsert_task_session(
         harness,

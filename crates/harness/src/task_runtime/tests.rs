@@ -381,3 +381,91 @@ async fn cancelling_running_work_flows_through_the_host_executor() {
     executor.release.notify_one();
     runtime.shutdown();
 }
+
+#[cfg(feature = "local-runtime")]
+#[tokio::test]
+async fn scheduled_next_run_at_advances_from_base_schedule_not_evaluation_time() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(FileTaskRuntimeStore::open(dir.path().to_path_buf(), 10).unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let runtime = TaskRuntime::new(
+        store,
+        move |submission, _action, _cancellation| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(submission);
+                Ok(TaskExecutorOutcome::Completed)
+            }
+        },
+        1,
+    );
+    let mut due = schedule(TaskScheduleDefinition {
+        starts_at: "2020-10-01T12:00:00Z".parse().unwrap(),
+        timezone: "UTC".to_string(),
+        recurrence: TaskScheduleRecurrence::Daily { interval: 1 },
+        end: TaskScheduleEnd::Never,
+    });
+    due.next_run_at = "2020-10-02T12:00:00Z".parse().unwrap();
+    runtime.replace_schedules(vec![due]).await.unwrap();
+    runtime.start().await.unwrap();
+
+    let submission = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .expect("scheduled submission");
+    runtime.shutdown();
+    match submission.trigger {
+        TaskTrigger::Schedule {
+            scheduled_for,
+            next_run_at,
+            ..
+        } => {
+            assert_eq!(
+                scheduled_for,
+                "2020-10-02T12:00:00Z".parse::<DateTime<Utc>>().unwrap()
+            );
+            assert_eq!(
+                next_run_at,
+                Some("2020-10-03T12:00:00Z".parse::<DateTime<Utc>>().unwrap())
+            );
+        }
+        other => panic!("expected scheduled trigger, got {other:?}"),
+    }
+}
+
+#[cfg(feature = "local-runtime")]
+#[tokio::test]
+async fn invalid_schedule_does_not_block_later_schedules() {
+    let dir = tempdir().unwrap();
+    let store = Arc::new(FileTaskRuntimeStore::open(dir.path().to_path_buf(), 10).unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let runtime = TaskRuntime::new(
+        store,
+        move |submission, _action, _cancellation| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(submission);
+                Ok(TaskExecutorOutcome::Completed)
+            }
+        },
+        1,
+    );
+    let mut invalid = schedule(definition(TaskScheduleRecurrence::Daily { interval: 1 }));
+    invalid.definition.timezone = "Not/AZone".to_string();
+    invalid.next_run_at = Utc::now() - chrono::Duration::minutes(1);
+    let mut valid = schedule(definition(TaskScheduleRecurrence::Daily { interval: 1 }));
+    valid.next_run_at = Utc::now() - chrono::Duration::minutes(1);
+    let valid_task_id = valid.task_id;
+    runtime
+        .replace_schedules(vec![invalid, valid])
+        .await
+        .unwrap();
+    runtime.start().await.unwrap();
+
+    let submission = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .expect("valid schedule submission");
+    runtime.shutdown();
+    assert_eq!(submission.task_id, valid_task_id);
+}

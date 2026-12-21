@@ -60,11 +60,42 @@ pub(crate) fn task_submission(
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TaskSchedulePrepareError {
+    #[error("invalid task schedule snapshot: {0}")]
+    Invalid(#[source] anyhow::Error),
+    #[error("failed to hydrate task schedule snapshot: {0}")]
+    Retryable(#[source] anyhow::Error),
+}
+
+impl TaskSchedulePrepareError {
+    fn invalid(error: anyhow::Error) -> Self {
+        Self::Invalid(error)
+    }
+
+    fn retryable(error: anyhow::Error) -> Self {
+        Self::Retryable(error)
+    }
+
+    pub(crate) fn is_retryable(&self) -> bool {
+        matches!(self, Self::Retryable(_))
+    }
+}
+
 /// Decrypt task instructions and remove transport ciphertext before local persistence.
 pub(crate) async fn hydrate_task_schedule(
     auth_provider: &WorkerAuthProvider,
-    mut schedule: TaskScheduleAssignment,
+    schedule: TaskScheduleAssignment,
 ) -> Result<TaskScheduleAssignment> {
+    hydrate_task_schedule_checked(auth_provider, schedule)
+        .await
+        .map_err(anyhow::Error::from)
+}
+
+async fn hydrate_task_schedule_checked(
+    auth_provider: &WorkerAuthProvider,
+    mut schedule: TaskScheduleAssignment,
+) -> std::result::Result<TaskScheduleAssignment, TaskSchedulePrepareError> {
     let Some(encrypted) = schedule.encrypted_payload.take() else {
         return Ok(schedule);
     };
@@ -72,17 +103,37 @@ pub(crate) async fn hydrate_task_schedule(
         || encrypted.object_type != "task_content"
         || encrypted.encryption_scope.as_deref() != Some("org")
     {
-        anyhow::bail!("task schedule ciphertext identity is invalid");
+        return Err(TaskSchedulePrepareError::invalid(anyhow::anyhow!(
+            "task schedule ciphertext identity is invalid"
+        )));
     }
-    let plaintext = decrypt_text_with_provider(auth_provider, &encrypted).await?;
-    let content: TaskEncryptedContent =
-        serde_json::from_str(&plaintext).context("parse decrypted task schedule content")?;
+    let plaintext = decrypt_text_with_provider(auth_provider, &encrypted)
+        .await
+        .map_err(TaskSchedulePrepareError::retryable)?;
+    let content: TaskEncryptedContent = serde_json::from_str(&plaintext)
+        .context("parse decrypted task schedule content")
+        .map_err(TaskSchedulePrepareError::invalid)?;
     schedule
         .payload
         .as_mut()
-        .context("scheduled task is missing plaintext metadata")?
+        .context("scheduled task is missing plaintext metadata")
+        .map_err(TaskSchedulePrepareError::invalid)?
         .instructions = content.instructions;
     Ok(schedule)
+}
+
+/// Hydrate and validate a complete schedule snapshot before replacing local state.
+pub(crate) async fn prepare_task_schedules(
+    auth_provider: &WorkerAuthProvider,
+    schedules: Vec<TaskScheduleAssignment>,
+) -> std::result::Result<(Vec<TaskScheduleAssignment>, Vec<TaskSchedule>), TaskSchedulePrepareError>
+{
+    let mut hydrated = Vec::with_capacity(schedules.len());
+    for schedule in schedules {
+        hydrated.push(hydrate_task_schedule_checked(auth_provider, schedule).await?);
+    }
+    let active = task_schedules(hydrated.clone())?;
+    Ok((hydrated, active))
 }
 
 /// Persist a hydrated plaintext assignment snapshot for offline restoration.
@@ -109,6 +160,10 @@ pub(crate) fn task_schedule(schedule: TaskScheduleAssignment) -> Result<TaskSche
     let payload = schedule
         .payload
         .context("scheduled task is missing hydrated content")?;
+    schedule
+        .definition
+        .validate()
+        .context("scheduled task has an invalid definition")?;
     Ok(TaskSchedule {
         id: schedule.id,
         task_id: schedule.task_id,
@@ -125,6 +180,15 @@ pub(crate) fn task_schedule(schedule: TaskScheduleAssignment) -> Result<TaskSche
         content: task_content(payload),
         revision: schedule.updated_at,
     })
+}
+
+fn task_schedules(
+    schedules: Vec<TaskScheduleAssignment>,
+) -> std::result::Result<Vec<TaskSchedule>, TaskSchedulePrepareError> {
+    schedules
+        .into_iter()
+        .map(|schedule| task_schedule(schedule).map_err(TaskSchedulePrepareError::invalid))
+        .collect()
 }
 
 fn task_content(payload: nenjo_events::TaskExecuteContent) -> TaskContent {
@@ -378,7 +442,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        PendingTaskArtifacts, persist_schedule_cache, task_runtime_responses, task_submission,
+        PendingTaskArtifacts, persist_schedule_cache, prepare_task_schedules,
+        task_runtime_responses, task_schedule, task_submission,
     };
     use crate::event_bridge::{ExecutionTaskArtifactsResponse, execution_task_artifacts_response};
 
@@ -485,6 +550,53 @@ mod tests {
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(value[0]["payload"]["instructions"], "stored as plain JSON");
         assert!(value[0].get("encrypted_payload").is_none());
+    }
+
+    #[test]
+    fn task_schedule_rejects_invalid_definition() {
+        let mut schedule = schedule_assignment();
+        schedule.definition.timezone = "Not/AZone".to_string();
+        let error = task_schedule(schedule).unwrap_err();
+        assert!(error.to_string().contains("invalid definition"));
+    }
+
+    #[tokio::test]
+    async fn schedule_hydration_is_all_or_nothing() {
+        let dir = tempdir().unwrap();
+        let provider =
+            crate::crypto::WorkerAuthProvider::load_or_create(dir.path().join("crypto")).unwrap();
+        let mut invalid = schedule_assignment();
+        invalid.encrypted_payload = Some(EncryptedPayload {
+            account_id: Uuid::new_v4(),
+            encryption_scope: Some("org".to_string()),
+            object_id: Uuid::new_v4(),
+            object_type: "task_content".to_string(),
+            algorithm: "xchacha20poly1305".to_string(),
+            key_version: 1,
+            nonce: "nonce".to_string(),
+            ciphertext: "ciphertext".to_string(),
+        });
+
+        let error = prepare_task_schedules(&provider, vec![schedule_assignment(), invalid])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("ciphertext identity is invalid"));
+        assert!(!error.is_retryable());
+    }
+
+    #[tokio::test]
+    async fn schedule_preparation_rejects_mixed_invalid_definition_snapshot() {
+        let dir = tempdir().unwrap();
+        let provider =
+            crate::crypto::WorkerAuthProvider::load_or_create(dir.path().join("crypto")).unwrap();
+        let mut invalid = schedule_assignment();
+        invalid.definition.timezone = "Not/AZone".to_string();
+
+        let error = prepare_task_schedules(&provider, vec![schedule_assignment(), invalid])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid definition"));
+        assert!(!error.is_retryable());
     }
 
     #[test]

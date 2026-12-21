@@ -31,6 +31,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Async waits report `requested_seconds`, `cap_seconds`, and per-operation `wait_budget_exhausted` with a terminal reason.
 - Notification sends expose `notification_id`, `scope`, `recipient`, and `delivery`; delivery transitions are persisted. Agent-scoped notification history is available via `list_notifications(agent=...)`.
 - External MCP connector resolution failures now fail reconciliation loudly instead of silently skipping the server.
+- `get_task` returns `schedule.starts_at` as an RFC3339 timestamp with its UTC offset and validates sibling schedule timestamps instead of emitting truncated values.
+- Consecutive scheduled task runs keep `last_run_at`, `next_run_at`, `occurrence_count`, dispatch state, and task status current; failed or rejected scheduled occurrences remain visible in `list_task_execution_runs`, and pre-start task failures persist a terminal reason on the task session.
+- Worker schedule evaluation advances `next_run_at` from the base schedule slot, isolates invalid schedules without blocking later ones, and rejects partial schedule snapshots instead of dropping schedules from local state.
 
 ## [0.46.0](https://github.com/nenjo-ai/nenjo/compare/v0.45.0...v0.46.0) - 2026-12-13
 

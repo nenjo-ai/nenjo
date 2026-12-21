@@ -747,12 +747,13 @@ fn task_schedule_document(record: &PlatformTaskScheduleRecord) -> Result<TaskSch
         .definition
         .starts_at
         .with_timezone(&timezone)
-        .format("%Y-%m-%dT%H:%M:%S%.f")
-        .to_string();
-    let starts_at = starts_at
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string();
+        .to_rfc3339();
+    let next_run_at = validate_schedule_timestamp(&record.next_run_at, "next_run_at")?;
+    let last_run_at = record
+        .last_run_at
+        .as_deref()
+        .map(|value| validate_schedule_timestamp(value, "last_run_at"))
+        .transpose()?;
     Ok(TaskScheduleDocument {
         enabled: record.enabled,
         starts_at,
@@ -761,9 +762,15 @@ fn task_schedule_document(record: &PlatformTaskScheduleRecord) -> Result<TaskSch
         end: record.definition.end.clone(),
         occurrence_count: u32::try_from(record.occurrence_count)
             .context("platform returned a negative task schedule occurrence count")?,
-        next_run_at: record.next_run_at.clone(),
-        last_run_at: record.last_run_at.clone(),
+        next_run_at,
+        last_run_at,
     })
+}
+
+fn validate_schedule_timestamp(value: &str, field: &str) -> Result<String> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .with_context(|| format!("platform returned invalid task schedule {field}: {value}"))?;
+    Ok(value.to_string())
 }
 
 fn value_uuid(value: &Value, field: &str, entity: &str) -> Result<Uuid> {
@@ -1279,7 +1286,15 @@ mod tests {
         assert_eq!(value["task"]["schedule"]["enabled"], true);
         assert_eq!(
             value["task"]["schedule"]["starts_at"],
-            "2026-08-28T14:00:00.123"
+            "2026-08-28T14:00:00.123-05:00"
+        );
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(
+                value["task"]["schedule"]["starts_at"]
+                    .as_str()
+                    .expect("starts_at string")
+            )
+            .is_ok()
         );
         assert_eq!(
             value["task"]["schedule"]["recurrence"]["frequency"],
@@ -1292,6 +1307,43 @@ mod tests {
         assert!(value["task"].get("execution_target").is_none());
         assert!(value["task"].get("encrypted_payload").is_none());
         assert!(value["task"]["labels"][0].is_string());
+    }
+
+    #[test]
+    fn task_schedule_document_serializes_starts_at_as_rfc3339_with_offset() {
+        let mut record = PlatformTaskScheduleRecord {
+            definition: nenjo_events::TaskScheduleDefinition {
+                starts_at: "2026-12-10T13:45:00Z".parse().unwrap(),
+                timezone: "America/Chicago".to_string(),
+                recurrence: TaskScheduleRecurrence::Daily { interval: 1 },
+                end: TaskScheduleEnd::Never,
+            },
+            occurrence_count: 5,
+            next_run_at: "2026-12-11T13:45:00Z".to_string(),
+            enabled: true,
+            last_run_at: Some("2026-12-10T13:45:00Z".to_string()),
+        };
+
+        let document = task_schedule_document(&record).unwrap();
+
+        assert_eq!(document.starts_at, "2026-12-10T07:45:00-06:00");
+        assert!(chrono::DateTime::parse_from_rfc3339(&document.starts_at).is_ok());
+        assert!(chrono::DateTime::parse_from_rfc3339(&document.next_run_at).is_ok());
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(document.last_run_at.as_deref().unwrap()).is_ok()
+        );
+
+        record.next_run_at = "2026-12-10T07:45:".to_string();
+        let error = task_schedule_document(&record).unwrap_err();
+        assert!(error.to_string().contains("next_run_at"));
+
+        record.next_run_at = "2026-12-11T13:45:00Z".to_string();
+        record.last_run_at = Some("2026-12-10T07:45:".to_string());
+        let error = task_schedule_document(&record).unwrap_err();
+        assert!(error.to_string().contains("last_run_at"));
+
+        record.last_run_at = None;
+        assert_eq!(task_schedule_document(&record).unwrap().last_run_at, None);
     }
 
     #[test]
