@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result, bail};
 use nenjo::Slug;
+use nenjo_events::TaskTerminalReason;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -57,6 +58,8 @@ pub struct ExecutionRunSummary {
     pub finished_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal_reason: Option<TaskTerminalReason>,
 }
 
 /// Result returned by `list_task_execution_runs`.
@@ -120,6 +123,10 @@ impl PlatformExecutionRunRecord {
             (None, None) => bail!("platform execution response did not include a target slug"),
             (Some(_), Some(_)) => bail!("platform execution response included multiple targets"),
         };
+        let terminal_reason = self
+            .error_code
+            .as_deref()
+            .map(|code| TaskTerminalReason::from_code(code).unwrap_or(TaskTerminalReason::Unknown));
         let error = self.error_summary.or(self.error_code);
         Ok(ExecutionRunSummary {
             id: self.id,
@@ -131,6 +138,7 @@ impl PlatformExecutionRunRecord {
             started_at: self.started_at,
             finished_at: self.completed_at.or(self.cancelled_at),
             error,
+            terminal_reason,
         })
     }
 }
@@ -213,6 +221,35 @@ mod tests {
                 "created_at": "2026-07-18T01:00:33Z",
                 "started_at": "2026-07-18T01:00:34Z"
             })
+        );
+    }
+
+    #[test]
+    fn failed_summary_keeps_the_structured_terminal_reason() {
+        let summary = execution_run_summary(json!({
+            "id": Uuid::new_v4(),
+            "task_slug": "nightly-audit-a1b2c3d4",
+            "status": "failed",
+            "trigger": "schedule",
+            "agent_slug": "auditor",
+            "routine_slug": null,
+            "scheduled_for": "2026-07-18T09:00:00Z",
+            "created_at": "2026-07-18T09:00:00Z",
+            "started_at": "2026-07-18T09:00:01Z",
+            "completed_at": "2026-07-18T09:07:35Z",
+            "cancelled_at": null,
+            "error_code": "model_provider_error",
+            "error_summary": "Model provider request failed"
+        }))
+        .unwrap();
+
+        assert_eq!(
+            summary.error.as_deref(),
+            Some("Model provider request failed")
+        );
+        assert_eq!(
+            summary.terminal_reason,
+            Some(TaskTerminalReason::ModelProviderError)
         );
     }
 

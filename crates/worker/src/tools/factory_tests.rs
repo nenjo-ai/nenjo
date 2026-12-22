@@ -2370,6 +2370,81 @@ async fn session_history_tools_list_paginate_read_and_search() {
 }
 
 #[tokio::test]
+async fn session_list_exposes_waiting_age_and_reason() {
+    use nenjo_sessions::{
+        SessionLeaseRequest, SessionOwnerKind, SessionRuntime, SessionRuntimeEvent, SessionStatus,
+        SessionStore, SessionUpsert,
+    };
+
+    let temp = tempdir().unwrap();
+    let stores = crate::sessions::WorkerSessionStores::new(temp.path());
+    let runtime = Arc::new(crate::sessions::WorkerSessionRuntime::with_host(
+        stores.clone(),
+        "history-waiting",
+    ));
+    let session_id = uuid::Uuid::new_v4();
+    let grant = runtime
+        .acquire_session_lease(SessionLeaseRequest {
+            session_id,
+            worker_id: "history-waiting".to_string(),
+            owner_kind: SessionOwnerKind::Task,
+            ttl: std::time::Duration::from_secs(30),
+        })
+        .await
+        .unwrap();
+    runtime
+        .record_batch(
+            &grant,
+            vec![SessionRuntimeEvent::SessionUpsert(SessionUpsert {
+                session_id,
+                kind: nenjo_sessions::SessionKind::Task,
+                status: SessionStatus::Waiting,
+                agent: Some("routine:daily".to_string()),
+                project: Some("demo".to_string()),
+                task_id: Some(session_id),
+                routine: Some("daily".to_string()),
+                execution_run_id: None,
+                parent_session_id: None,
+                lease: None,
+                memory_namespace: None,
+                refs: Default::default(),
+                metadata: serde_json::json!({
+                    "progress": "recoverable from persisted session state"
+                }),
+            })],
+        )
+        .await
+        .unwrap();
+    runtime.release_session_lease(grant).await.unwrap();
+    let mut record = stores.records.get(session_id).unwrap().unwrap();
+    record.updated_at = chrono::Utc::now() - chrono::Duration::minutes(90);
+    stores.records.put(&record).unwrap();
+
+    let backend = runtime.clone() as Arc<dyn SessionRuntime>;
+    let tools = crate::tools::session_history::session_history_tools(backend, None);
+    let list = tools
+        .iter()
+        .find(|tool| tool.name() == "session_list")
+        .expect("session_list tool");
+    let result = list
+        .execute(serde_json::json!({ "status": "waiting" }))
+        .await
+        .unwrap();
+    assert!(result.success);
+    let page: serde_json::Value = serde_json::from_str(&result.output.text_content()).unwrap();
+    let rows = page["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["agent"], "routine:daily");
+    assert_eq!(
+        rows[0]["waiting_reason"],
+        "recoverable from persisted session state"
+    );
+    assert!(rows[0]["waiting_age_seconds"].as_i64().unwrap() >= 5_400);
+    assert!(rows[0]["waiting_since"].is_string());
+    assert!(rows[0]["age_seconds"].is_i64());
+}
+
+#[tokio::test]
 async fn session_read_projects_tool_names_and_runtime_context() {
     use nenjo_sessions::{
         SessionLeaseRequest, SessionOwnerKind, SessionRuntime, SessionRuntimeEvent,

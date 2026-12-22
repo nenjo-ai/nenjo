@@ -157,6 +157,12 @@ impl WorkerRuntime {
             assembly.session_stores.clone(),
             shutdown.clone(),
         );
+        configure_waiting_session_expiry(
+            config.sessions.parked_timeout_hours,
+            assembly.session_runtime.clone(),
+            shutdown.clone(),
+        )
+        .await;
         let organization_settings =
             crate::bootstrap::load_cached_organization_settings(&config.manifests_dir);
 
@@ -304,6 +310,32 @@ impl WorkerRuntime {
         }
         executions.clear();
     }
+}
+
+async fn configure_waiting_session_expiry(
+    parked_timeout_hours: u64,
+    runtime: WorkerSessionRuntime,
+    shutdown: CancellationToken,
+) {
+    if parked_timeout_hours == 0 {
+        return;
+    }
+    let timeout = Duration::from_secs(parked_timeout_hours.saturating_mul(60).saturating_mul(60));
+    if let Err(error) = runtime.expire_waiting_sessions(timeout).await {
+        warn!(%error, "Failed to expire parked waiting sessions on startup");
+    }
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(60 * 60)) => {
+                    if let Err(error) = runtime.expire_waiting_sessions(timeout).await {
+                        warn!(%error, "Failed to expire parked waiting sessions");
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn configure_session_cleanup(

@@ -13,17 +13,17 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use nenjo::{ProjectLocation, Slug, TaskInput};
-use nenjo_events::{Response, StepAgent};
+use nenjo_events::{Response, StepAgent, TaskTerminalReason};
 use nenjo_models::ArtifactRef;
 
 use nenjo_harness::events::HarnessEvent;
 use nenjo_harness::registry::{ActiveExecution, ExecutionKind, ExecutionRegistry};
 use nenjo_harness::request::TaskRequest;
 use nenjo_harness::task_session::{
-    RoutineStepSessionRecord, SessionUpsertMode, TaskSessionRecord, failure_code,
-    record_routine_step_turn_event, task_memory_namespace, task_session_for_execution,
-    transition_routine_step_session, transition_task_session, update_task_checkpoint,
-    upsert_task_session,
+    RoutineStepSessionRecord, SessionUpsertMode, TaskSessionRecord, fail_routine_step_session,
+    failure_code, record_routine_step_turn_event, task_memory_namespace,
+    task_session_for_execution, transition_routine_step_session, transition_task_session,
+    update_task_checkpoint, upsert_task_session,
 };
 use nenjo_harness::{Harness, ProviderRuntime, TaskExecutorOutcome};
 
@@ -238,10 +238,21 @@ where
                 TaskExecutionOutcome::failed("Cancelled", 0, 0),
                 TaskExecutorOutcome::Cancelled,
             )),
-            SessionStatus::Failed => Some((
-                TaskExecutionOutcome::failed("Previously failed", 0, 0),
-                TaskExecutorOutcome::Failed("Previously failed".to_string()),
-            )),
+            SessionStatus::Failed => {
+                let terminal_reason = record
+                    .summary
+                    .last_error_code
+                    .as_deref()
+                    .and_then(TaskTerminalReason::from_code)
+                    .unwrap_or(TaskTerminalReason::PreviouslyFailed);
+                Some((
+                    TaskExecutionOutcome::failed("Previously failed", 0, 0),
+                    TaskExecutorOutcome::Failed {
+                        error: "Previously failed".to_string(),
+                        terminal_reason,
+                    },
+                ))
+            }
             SessionStatus::Pending
             | SessionStatus::Active
             | SessionStatus::Paused
@@ -290,7 +301,10 @@ where
             execution_run_id,
             task_id,
             TaskExecutionOutcome::failed(&error, 0, 0),
-            TaskExecutorOutcome::Failed(error),
+            TaskExecutorOutcome::Failed {
+                error,
+                terminal_reason: TaskTerminalReason::ExecutionAlreadyActive,
+            },
         ));
     }
     match executions.entry(task_id) {
@@ -308,7 +322,10 @@ where
                 execution_run_id,
                 task_id,
                 TaskExecutionOutcome::failed(&error, 0, 0),
-                TaskExecutorOutcome::Failed(error),
+                TaskExecutorOutcome::Failed {
+                    error,
+                    terminal_reason: TaskTerminalReason::TaskAlreadyActive,
+                },
             ));
         }
         Entry::Vacant(entry) => {
@@ -492,7 +509,7 @@ where
                     execution_run_id,
                     status: SessionStatus::Failed,
                     title: Some(title),
-                    error_code: Some("worktree_setup_failed"),
+                    error_code: Some(TaskTerminalReason::WorktreeSetupFailed),
                     error_summary: Some(&error_msg),
                 };
                 upsert_task_session(
@@ -510,7 +527,10 @@ where
                     execution_run_id,
                     task_id,
                     TaskExecutionOutcome::failed(&error_msg, 0, 0),
-                    TaskExecutorOutcome::Failed(error_msg),
+                    TaskExecutorOutcome::Failed {
+                        error: error_msg,
+                        terminal_reason: TaskTerminalReason::WorktreeSetupFailed,
+                    },
                 ));
             }
         }
@@ -677,7 +697,10 @@ where
             execution_run_id,
             task_id,
             outcome,
-            TaskExecutorOutcome::Failed(error),
+            TaskExecutorOutcome::Failed {
+                error,
+                terminal_reason: error_code,
+            },
         ));
     }
 
@@ -1198,12 +1221,15 @@ where
     } else if outcome.success {
         TaskExecutorOutcome::Completed
     } else {
-        TaskExecutorOutcome::Failed(
-            outcome
-                .error
-                .clone()
-                .unwrap_or_else(|| "Routine failed".to_string()),
-        )
+        let error = outcome
+            .error
+            .clone()
+            .unwrap_or_else(|| "Routine failed".to_string());
+        let terminal_reason = failure_code(&harness.sessions(), execution_run_id, &error).await;
+        TaskExecutorOutcome::Failed {
+            error,
+            terminal_reason,
+        }
     };
     Ok(task_execution_result(
         execution_run_id,
@@ -1385,14 +1411,51 @@ where
                                 );
                             }
                         }
-                        if let nenjo::RoutineEvent::StepFailed { step_run_id, .. } = &ev
-                            && step_sessions_upserted.contains(step_run_id) {
-                                transition_routine_step_session(
-                                    harness,
-                                    *step_run_id,
-                                    SessionStatus::Failed,
-                                );
-                            }
+                        if let nenjo::RoutineEvent::StepFailed {
+                            step_slug,
+                            step_run_id,
+                            step_name,
+                            error,
+                            ..
+                        } = &ev
+                        {
+                            let routine_step = routine_slug.as_deref().and_then(|routine_slug| {
+                                manifest
+                                    .routines
+                                    .iter()
+                                    .find(|routine| routine.slug.as_str() == routine_slug)
+                                    .and_then(|routine| {
+                                        routine.steps.iter().find(|step| step.slug == *step_slug)
+                                    })
+                            });
+                            let agent_slug = routine_step.and_then(|step| step.agent.as_ref());
+                            let agent_name = agent_slug.and_then(|agent_slug| {
+                                manifest
+                                    .agents
+                                    .iter()
+                                    .find(|agent| agent.slug == *agent_slug)
+                                    .map(|agent| agent.name.as_str())
+                            });
+                            let include_upsert = step_sessions_upserted.insert(*step_run_id);
+                            fail_routine_step_session(
+                                harness,
+                                &RoutineStepSessionRecord {
+                                    parent_task_id: task_id,
+                                    step_run_id: *step_run_id,
+                                    step_slug: step_slug.as_str(),
+                                    step_name,
+                                    project_slug: &project_slug,
+                                    routine_slug: routine_slug.as_deref(),
+                                    execution_run_id,
+                                    agent_slug: agent_slug.map(|slug| slug.as_str()),
+                                    agent_name,
+                                    memory_namespace: step_memory_namespace.as_deref(),
+                                },
+                                include_upsert,
+                                error,
+                            )
+                            .await;
+                        }
                         if let nenjo::RoutineEvent::Done { result, handoffs, .. } = &ev {
                             routine_passed = result.passed;
                             terminal_handoffs.clone_from(handoffs);

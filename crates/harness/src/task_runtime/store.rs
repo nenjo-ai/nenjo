@@ -3,7 +3,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
-use super::types::{TaskExecutionState, TaskInboxAction, TaskInboxItem, TaskSchedule};
+use super::types::{
+    TaskExecutionState, TaskInboxAction, TaskInboxItem, TaskRejection, TaskSchedule,
+};
 
 /// Result of a durable inbox insertion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +97,6 @@ pub trait TaskRuntimeStore: Send + Sync {
         scheduled_for: DateTime<Utc>,
         next_run_at: Option<DateTime<Utc>>,
         item: TaskInboxItem,
-        rejection: Option<String>,
+        rejection: Option<TaskRejection>,
     ) -> Result<OccurrenceOutcome>;
 }

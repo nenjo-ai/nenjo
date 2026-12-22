@@ -466,6 +466,10 @@ pub struct SessionConfig {
     /// Run periodic cleanup every N hours. Set to 0 to disable periodic cleanup.
     #[serde(default = "default_session_cleanup_interval_hours")]
     pub cleanup_interval_hours: u64,
+    /// Cancel parked waiting sessions after this many hours without resume.
+    /// Set to 0 to disable waiting-session expiry.
+    #[serde(default = "default_session_parked_timeout_hours")]
+    pub parked_timeout_hours: u64,
 }
 
 /// Worker-local task queue and concurrency controls.
@@ -504,6 +508,10 @@ fn default_session_cleanup_interval_hours() -> u64 {
     24
 }
 
+fn default_session_parked_timeout_hours() -> u64 {
+    24
+}
+
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
@@ -511,6 +519,7 @@ impl Default for SessionConfig {
             retention_days: default_session_retention_days(),
             cleanup_on_startup: true,
             cleanup_interval_hours: default_session_cleanup_interval_hours(),
+            parked_timeout_hours: default_session_parked_timeout_hours(),
         }
     }
 }

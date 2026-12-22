@@ -11,7 +11,8 @@ use uuid::Uuid;
 
 use crate::task_runtime::{
     CancellationOutcome, ContinuationOutcome, EnqueueOutcome, OccurrenceOutcome,
-    TaskExecutionState, TaskInboxAction, TaskInboxItem, TaskRuntimeStore, TaskSchedule,
+    TaskExecutionState, TaskInboxAction, TaskInboxItem, TaskRejection, TaskRuntimeStore,
+    TaskSchedule, TaskTerminalReason,
 };
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -277,8 +278,8 @@ impl TaskRuntimeStore for FileTaskRuntimeStore {
             );
         }
         match &mut state {
-            TaskExecutionState::Failed { error } => truncate(error, 500),
-            TaskExecutionState::Rejected { reason } => truncate(reason, 500),
+            TaskExecutionState::Failed { error, .. } => truncate(error, 500),
+            TaskExecutionState::Rejected { reason, .. } => truncate(reason, 500),
             TaskExecutionState::Queued
             | TaskExecutionState::Running
             | TaskExecutionState::WaitingForHuman
@@ -364,7 +365,7 @@ impl TaskRuntimeStore for FileTaskRuntimeStore {
         scheduled_for: DateTime<Utc>,
         next_run_at: Option<DateTime<Utc>>,
         mut item: TaskInboxItem,
-        rejection: Option<String>,
+        rejection: Option<TaskRejection>,
     ) -> Result<OccurrenceOutcome> {
         let mut snapshot = self.snapshot.lock().await;
         let Some(schedule) = snapshot
@@ -392,13 +393,17 @@ impl TaskRuntimeStore for FileTaskRuntimeStore {
         });
         let outcome = if duplicate {
             OccurrenceOutcome::Duplicate
-        } else if let Some(reason) = rejection {
-            item.state = TaskExecutionState::Rejected { reason };
+        } else if let Some(rejection) = rejection {
+            item.state = TaskExecutionState::Rejected {
+                reason: rejection.reason,
+                terminal_reason: rejection.terminal_reason,
+            };
             snapshot.inbox.push(item.clone());
             OccurrenceOutcome::Rejected(Box::new(item))
         } else if overlap {
             item.state = TaskExecutionState::Rejected {
                 reason: "task already has a queued or running execution".to_string(),
+                terminal_reason: TaskTerminalReason::TaskAlreadyActive,
             };
             snapshot.inbox.push(item.clone());
             OccurrenceOutcome::Rejected(Box::new(item))

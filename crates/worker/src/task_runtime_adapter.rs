@@ -211,9 +211,21 @@ pub(crate) fn task_runtime_response(event: TaskRuntimeEvent) -> Response {
         TaskExecutionState::Running => WireTaskExecutionState::Running,
         TaskExecutionState::WaitingForHuman => WireTaskExecutionState::WaitingForHuman,
         TaskExecutionState::Completed => WireTaskExecutionState::Completed,
-        TaskExecutionState::Failed { error } => WireTaskExecutionState::Failed { error },
+        TaskExecutionState::Failed {
+            error,
+            terminal_reason,
+        } => WireTaskExecutionState::Failed {
+            error,
+            terminal_reason,
+        },
         TaskExecutionState::Cancelled => WireTaskExecutionState::Cancelled,
-        TaskExecutionState::Rejected { reason } => WireTaskExecutionState::Rejected { reason },
+        TaskExecutionState::Rejected {
+            reason,
+            terminal_reason,
+        } => WireTaskExecutionState::Rejected {
+            reason,
+            terminal_reason,
+        },
     };
     let origin = match item.submission.trigger {
         TaskTrigger::Manual => TaskExecutionOrigin::Manual,
@@ -249,11 +261,11 @@ pub(crate) fn task_execution_watch_state(state: &TaskExecutionState) -> TaskExec
         TaskExecutionState::Running => TaskExecutionWatchState::Running,
         TaskExecutionState::WaitingForHuman => TaskExecutionWatchState::WaitingForHuman,
         TaskExecutionState::Completed => TaskExecutionWatchState::Completed,
-        TaskExecutionState::Failed { error } => TaskExecutionWatchState::Failed {
+        TaskExecutionState::Failed { error, .. } => TaskExecutionWatchState::Failed {
             error: error.clone(),
         },
         TaskExecutionState::Cancelled => TaskExecutionWatchState::Cancelled,
-        TaskExecutionState::Rejected { reason } => TaskExecutionWatchState::Rejected {
+        TaskExecutionState::Rejected { reason, .. } => TaskExecutionWatchState::Rejected {
             reason: reason.clone(),
         },
     }
@@ -433,6 +445,7 @@ mod tests {
         Command, EncryptedPayload, ExecutionEventPayload, Response, TaskExecuteContent,
         TaskExecutionState as WireTaskExecutionState, TaskExecutionTarget, TaskExecutionTrigger,
         TaskScheduleAssignment, TaskScheduleDefinition, TaskScheduleEnd, TaskScheduleRecurrence,
+        TaskTerminalReason,
     };
     use nenjo_harness::{
         TaskContent, TaskExecutionState, TaskInboxItem, TaskRuntimeEvent, TaskSubmission,
@@ -703,6 +716,7 @@ mod tests {
         assert_eq!(
             update(TaskExecutionState::Failed {
                 error: "provider timeout".to_string(),
+                terminal_reason: TaskTerminalReason::ModelProviderError,
             })
             .state,
             TaskExecutionWatchState::Failed {
@@ -716,12 +730,34 @@ mod tests {
         assert_eq!(
             update(TaskExecutionState::Rejected {
                 reason: "overlapping execution".to_string(),
+                terminal_reason: TaskTerminalReason::WorkerInboxRejected,
             })
             .state,
             TaskExecutionWatchState::Rejected {
                 reason: "overlapping execution".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn failed_runtime_state_preserves_the_typed_terminal_reason() {
+        let event = runtime_event(TaskExecutionState::Failed {
+            error: "provider returned 500".to_string(),
+            terminal_reason: TaskTerminalReason::ModelProviderError,
+        });
+        let Response::TaskExecutionState {
+            state:
+                WireTaskExecutionState::Failed {
+                    error,
+                    terminal_reason,
+                },
+            ..
+        } = super::task_runtime_response(event)
+        else {
+            panic!("expected task execution state response");
+        };
+        assert_eq!(error, "provider returned 500");
+        assert_eq!(terminal_reason, TaskTerminalReason::ModelProviderError);
     }
 
     #[test]

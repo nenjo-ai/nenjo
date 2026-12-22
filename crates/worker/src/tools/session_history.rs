@@ -76,6 +76,26 @@ fn bounded(text: &str, max_chars: usize) -> String {
 }
 
 fn session_summary_row(record: &SessionRecord) -> serde_json::Value {
+    let now = chrono::Utc::now();
+    let waiting = record.status == SessionStatus::Waiting;
+    let age_seconds = now
+        .signed_duration_since(record.created_at)
+        .num_seconds()
+        .max(0);
+    let waiting_age_seconds = waiting.then(|| {
+        now.signed_duration_since(record.updated_at)
+            .num_seconds()
+            .max(0)
+    });
+    let waiting_since = waiting.then(|| record.updated_at.to_rfc3339());
+    let waiting_reason = waiting.then(|| {
+        record
+            .summary
+            .last_progress_message
+            .clone()
+            .or_else(|| record.summary.last_error_summary.clone())
+            .unwrap_or_else(|| "waiting without progress detail".to_string())
+    });
     json!({
         "session_id": record.session_id,
         "kind": record.kind,
@@ -87,6 +107,10 @@ fn session_summary_row(record: &SessionRecord) -> serde_json::Value {
         "execution_run_id": record.execution_run_id,
         "created_at": record.created_at.to_rfc3339(),
         "updated_at": record.updated_at.to_rfc3339(),
+        "age_seconds": age_seconds,
+        "waiting_since": waiting_since,
+        "waiting_age_seconds": waiting_age_seconds,
+        "waiting_reason": waiting_reason,
         "last_error_summary": record.summary.last_error_summary,
         "last_progress_message": record.summary.last_progress_message,
     })
@@ -492,7 +516,7 @@ impl Tool for SessionListTool {
     }
 
     fn description(&self) -> &str {
-        "List prior sessions on this worker, newest first, with pagination. Returns truncated=true when more sessions match than the page limit. Each row includes the session id, kind (chat/task/domain), status, title or first user prompt, agent, project, timestamps, and last error. Use session_read to inspect a session's transcript."
+        "List prior sessions on this worker, newest first, with pagination. Returns truncated=true when more sessions match than the page limit. Each row includes the session id, kind (chat/task/domain), status, title or first user prompt, agent, project, timestamps, and last error. Waiting rows include age, waiting_since, and waiting_reason so stale parked sessions are actionable. Use session_read to inspect a session's transcript."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {

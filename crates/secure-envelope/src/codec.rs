@@ -1147,18 +1147,22 @@ impl EnvelopeCodec for SecureEnvelopeCodec {
                 recovered,
             } => {
                 let state = match state {
-                    nenjo_events::TaskExecutionState::Failed { error } => {
-                        nenjo_events::TaskExecutionState::Failed {
-                            error: Self::redact_error_text(Some(error), "Execution failed")
-                                .expect("present error remains present"),
-                        }
-                    }
-                    nenjo_events::TaskExecutionState::Rejected { reason } => {
-                        nenjo_events::TaskExecutionState::Rejected {
-                            reason: Self::redact_error_text(Some(reason), "Execution rejected")
-                                .expect("present reason remains present"),
-                        }
-                    }
+                    nenjo_events::TaskExecutionState::Failed {
+                        error,
+                        terminal_reason,
+                    } => nenjo_events::TaskExecutionState::Failed {
+                        error: Self::redact_error_text(Some(error), "Execution failed")
+                            .expect("present error remains present"),
+                        terminal_reason,
+                    },
+                    nenjo_events::TaskExecutionState::Rejected {
+                        reason,
+                        terminal_reason,
+                    } => nenjo_events::TaskExecutionState::Rejected {
+                        reason: Self::redact_error_text(Some(reason), "Execution rejected")
+                            .expect("present reason remains present"),
+                        terminal_reason,
+                    },
                     other => other,
                 };
                 Ok(Some(Response::TaskExecutionState {
@@ -1251,6 +1255,48 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[tokio::test]
+    async fn task_failure_redaction_preserves_the_typed_reason() {
+        let actor_user_id = Uuid::new_v4();
+        let provider = StubKeyProvider {
+            user_keys: Arc::new(RwLock::new(HashMap::new())),
+        };
+        let codec = SecureEnvelopeCodec::new(provider, Uuid::new_v4());
+        let response = Response::TaskExecutionState {
+            execution_run_id: Uuid::new_v4(),
+            task_id: Uuid::new_v4(),
+            state: nenjo_events::TaskExecutionState::Failed {
+                error: "secret provider body".to_string(),
+                terminal_reason: nenjo_events::TaskTerminalReason::ModelProviderError,
+            },
+            origin: nenjo_events::TaskExecutionOrigin::Manual,
+            revision: 1,
+            recovered: false,
+        };
+
+        let encoded = codec
+            .encode_response(&CodecContext::for_actor(actor_user_id), response)
+            .await
+            .expect("task failure response encodes")
+            .expect("task failure response is retained");
+        let Response::TaskExecutionState {
+            state:
+                nenjo_events::TaskExecutionState::Failed {
+                    error,
+                    terminal_reason,
+                },
+            ..
+        } = encoded
+        else {
+            panic!("expected task execution state response");
+        };
+        assert_eq!(error, "Execution failed");
+        assert_eq!(
+            terminal_reason,
+            nenjo_events::TaskTerminalReason::ModelProviderError
+        );
     }
 
     #[tokio::test]

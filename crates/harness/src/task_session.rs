@@ -3,6 +3,7 @@
 use chrono::Utc;
 use nenjo::memory::MemoryScope;
 use nenjo::routines::human_materialization::RoutineCheckpoint;
+use nenjo_events::TaskTerminalReason;
 use nenjo_sessions::{
     CheckpointPatch, ExecutionPhase, SessionCheckpointUpdate, SessionKind, SessionOwnerKind,
     SessionRecord, SessionRefs, SessionRuntime, SessionRuntimeEvent, SessionStatus, SessionSummary,
@@ -61,17 +62,18 @@ pub struct TaskSessionRecord<'a> {
     pub execution_run_id: Uuid,
     pub status: SessionStatus,
     pub title: Option<&'a str>,
-    pub error_code: Option<&'a str>,
+    pub error_code: Option<TaskTerminalReason>,
     pub error_summary: Option<&'a str>,
 }
 
 /// Build the terminal transcript and status events for a failed session.
 pub fn session_failed_events(
     session_id: Uuid,
-    code: &str,
+    code: TaskTerminalReason,
     summary: &str,
 ) -> Vec<SessionRuntimeEvent> {
     let summary = SessionSummary::bounded(summary, SessionSummary::ERROR_SUMMARY_MAX_CHARS);
+    let code = code.as_str();
     vec![
         SessionRuntimeEvent::TranscriptAppend(SessionTranscriptAppend {
             session_id,
@@ -96,21 +98,28 @@ pub fn session_failed_events(
 /// `has_turn_activity` is false when the transcript contains only the initial
 /// `SessionStarted` event, which distinguishes a pre-start failure from a
 /// mid-run failure.
-pub fn classify_failure(message: &str, has_turn_activity: bool) -> &'static str {
+pub fn classify_failure(message: &str, has_turn_activity: bool) -> TaskTerminalReason {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("budget") || lower.contains("max_tokens") || lower.contains("token limit") {
-        "budget_exhausted"
+    if lower.contains("queue deadline exceeded") {
+        TaskTerminalReason::QueueTimeout
+    } else if lower.contains("queue is full") {
+        TaskTerminalReason::QueueFull
+    } else if lower.contains("budget")
+        || lower.contains("max_tokens")
+        || lower.contains("token limit")
+    {
+        TaskTerminalReason::BudgetExhausted
     } else if lower.contains("provider")
         || lower.contains("openai")
         || lower.contains("anthropic")
         || lower.contains("model request")
         || lower.contains("model returned")
     {
-        "model_provider_error"
+        TaskTerminalReason::ModelProviderError
     } else if !has_turn_activity {
-        "failed_before_start"
+        TaskTerminalReason::FailedBeforeStart
     } else {
-        "internal"
+        TaskTerminalReason::Internal
     }
 }
 
@@ -120,7 +129,7 @@ pub async fn failure_code<SessionRt>(
     sessions: &crate::HarnessSessions<SessionRt>,
     session_id: Uuid,
     message: &str,
-) -> &'static str
+) -> TaskTerminalReason
 where
     SessionRt: SessionRuntime + 'static,
 {
@@ -204,6 +213,16 @@ pub enum SessionUpsertMode {
     Spawn,
 }
 
+/// Resolve the session attribution for a task execution.
+///
+/// Routine runs have no single assigned agent at the task level, so they use a
+/// stable system identity that remains filterable through `session_list`.
+pub fn task_session_agent(agent_slug: Option<&str>, routine_slug: Option<&str>) -> Option<String> {
+    agent_slug
+        .map(ToString::to_string)
+        .or_else(|| routine_slug.map(|slug| format!("routine:{slug}")))
+}
+
 /// Persist the canonical task session shape through the configured runtime.
 pub async fn upsert_task_session<P, SessionRt>(
     harness: &Harness<P, SessionRt>,
@@ -223,7 +242,7 @@ where
         task_id: params.task_id,
         status: params.status,
         project: (!project_slug.is_empty()).then(|| project_slug.to_string()),
-        agent: agent_slug.map(ToString::to_string),
+        agent: task_session_agent(agent_slug, routine_slug),
         routine: routine_slug.map(ToString::to_string),
         execution_run_id: params.execution_run_id,
         memory_namespace: params.memory_namespace.map(ToOwned::to_owned),
@@ -233,7 +252,7 @@ where
             "agent_name": agent_name,
             "task_id": params.task_id,
             "title": params.title,
-            "error_code": params.error_code,
+            "error_code": params.error_code.map(TaskTerminalReason::as_str),
             "error_summary": params.error_summary,
         }),
     };
@@ -241,7 +260,7 @@ where
     if params.status == SessionStatus::Failed {
         events.extend(session_failed_events(
             params.session_id,
-            params.error_code.unwrap_or("failed"),
+            params.error_code.unwrap_or(TaskTerminalReason::Failed),
             params
                 .error_summary
                 .unwrap_or("task session failed without a recorded error"),
@@ -341,6 +360,41 @@ pub fn record_routine_step_turn_event<P, SessionRt>(
         events.push(routine_step_session_upsert_event(params));
     }
     events.extend(session_runtime_events_from_turn_event(&context, event));
+    harness.sessions().record_events_best_effort(
+        params.step_run_id,
+        SessionOwnerKind::Task,
+        events,
+    );
+}
+
+/// Build terminal failure events for a routine-step session, optionally
+/// creating the session record for a lane that failed before its first turn.
+pub fn routine_step_failure_events(
+    params: &RoutineStepSessionRecord<'_>,
+    include_upsert: bool,
+    code: TaskTerminalReason,
+    summary: &str,
+) -> Vec<SessionRuntimeEvent> {
+    let mut events = Vec::new();
+    if include_upsert {
+        events.push(routine_step_session_upsert_event(params));
+    }
+    events.extend(session_failed_events(params.step_run_id, code, summary));
+    events
+}
+
+/// Mark a routine-step session failed with its structured reason and summary.
+pub async fn fail_routine_step_session<P, SessionRt>(
+    harness: &Harness<P, SessionRt>,
+    params: &RoutineStepSessionRecord<'_>,
+    include_upsert: bool,
+    error: &str,
+) where
+    P: ProviderRuntime,
+    SessionRt: nenjo_sessions::SessionRuntime + 'static,
+{
+    let code = failure_code(&harness.sessions(), params.step_run_id, error).await;
+    let events = routine_step_failure_events(params, include_upsert, code, error);
     harness.sessions().record_events_best_effort(
         params.step_run_id,
         SessionOwnerKind::Task,
@@ -467,14 +521,15 @@ mod tests {
     use nenjo_sessions::{
         SessionKind, SessionLease, SessionLeaseGrant, SessionLeaseRequest, SessionRecord,
         SessionRefs, SessionRuntime, SessionRuntimeEvent, SessionStatus, SessionSummary,
-        SessionTranscriptEvent, SessionTranscriptEventPayload, SessionWriteOutcome,
-        TranscriptQuery,
+        SessionTerminal, SessionTranscriptAppend, SessionTranscriptEvent,
+        SessionTranscriptEventPayload, SessionWriteOutcome, TranscriptQuery,
     };
     use uuid::Uuid;
 
     use super::{
-        RoutineStepSessionRecord, TaskSessionUpsert, classify_failure, failure_code,
-        routine_step_session_upsert_event, task_session_for_execution, task_session_upsert_event,
+        RoutineStepSessionRecord, TaskSessionUpsert, TaskTerminalReason, classify_failure,
+        failure_code, routine_step_failure_events, routine_step_session_upsert_event,
+        task_session_agent, task_session_for_execution, task_session_upsert_event,
     };
 
     fn session_record(
@@ -692,25 +747,42 @@ mod tests {
 
         assert_eq!(
             failure_code(&sessions, execution_run_id, "boom").await,
-            "internal"
+            TaskTerminalReason::Internal
         );
         assert_eq!(
             failure_code(&sessions, task_id, "boom").await,
-            "failed_before_start"
+            TaskTerminalReason::FailedBeforeStart
         );
     }
 
     #[test]
     fn failure_classification_distinguishes_pre_start_and_provider_errors() {
-        assert_eq!(classify_failure("boom", false), "failed_before_start");
-        assert_eq!(classify_failure("boom", true), "internal");
+        assert_eq!(
+            classify_failure("boom", false),
+            TaskTerminalReason::FailedBeforeStart
+        );
+        assert_eq!(classify_failure("boom", true), TaskTerminalReason::Internal);
+        assert_eq!(
+            classify_failure(
+                "root executions: queue deadline exceeded after 300 seconds (capacity 5, waited 300038ms)",
+                true
+            ),
+            TaskTerminalReason::QueueTimeout
+        );
+        assert_eq!(
+            classify_failure(
+                "root executions: queue is full (maximum 8 waiting requests)",
+                true
+            ),
+            TaskTerminalReason::QueueFull
+        );
         assert_eq!(
             classify_failure("model provider returned 500", true),
-            "model_provider_error"
+            TaskTerminalReason::ModelProviderError
         );
         assert_eq!(
             classify_failure("token budget exhausted", true),
-            "budget_exhausted"
+            TaskTerminalReason::BudgetExhausted
         );
     }
 
@@ -783,5 +855,54 @@ mod tests {
         );
         assert_eq!(upsert.metadata["step_run_id"], step_run_id.to_string());
         assert_eq!(upsert.metadata["step_slug"], "agent_step");
+    }
+
+    #[test]
+    fn routine_run_sessions_receive_a_filterable_system_agent_identity() {
+        assert_eq!(
+            task_session_agent(None, Some("pre-open")).as_deref(),
+            Some("routine:pre-open")
+        );
+        assert_eq!(
+            task_session_agent(Some("analyst"), Some("pre-open")).as_deref(),
+            Some("analyst")
+        );
+    }
+
+    #[test]
+    fn routine_step_failure_events_carry_the_structured_reason_and_summary() {
+        let event = routine_step_failure_events(
+            &RoutineStepSessionRecord {
+                parent_task_id: Uuid::new_v4(),
+                step_run_id: Uuid::new_v4(),
+                step_slug: "research_edgar",
+                step_name: "Research EDGAR",
+                project_slug: "demo",
+                routine_slug: Some("daily"),
+                execution_run_id: Uuid::new_v4(),
+                agent_slug: Some("analyst"),
+                agent_name: Some("Analyst"),
+                memory_namespace: None,
+            },
+            false,
+            TaskTerminalReason::QueueTimeout,
+            "root executions: queue deadline exceeded after 300 seconds (capacity 5, waited 300038ms)",
+        );
+        assert!(matches!(
+            event[0],
+            SessionRuntimeEvent::TranscriptAppend(SessionTranscriptAppend {
+                payload: SessionTranscriptEventPayload::SessionFailed { ref code, ref summary },
+                ..
+            }) if code == "queue_timeout" && summary.contains("capacity 5")
+        ));
+        assert!(matches!(
+            event[1],
+            SessionRuntimeEvent::Terminal(SessionTerminal {
+                status: SessionStatus::Failed,
+                ref reason_code,
+                ref reason_summary,
+                ..
+            }) if reason_code == "queue_timeout" && reason_summary.contains("waited 300038ms")
+        ));
     }
 }

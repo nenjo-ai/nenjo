@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
-pub use nenjo_events::TaskExecutionTarget;
 use nenjo_events::TaskScheduleDefinition;
+pub use nenjo_events::{TaskExecutionTarget, TaskTerminalReason};
 use nenjo_models::ArtifactRef;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -71,6 +71,17 @@ pub enum TaskInboxAction {
     },
 }
 
+/// A durable rejection receipt and its machine-readable reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRejection {
+    pub reason: String,
+    pub terminal_reason: TaskTerminalReason,
+}
+
+fn default_rejected_terminal_reason() -> TaskTerminalReason {
+    TaskTerminalReason::WorkerInboxRejected
+}
+
 /// Durable lifecycle state for one local task invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -79,9 +90,17 @@ pub enum TaskExecutionState {
     Running,
     WaitingForHuman,
     Completed,
-    Failed { error: String },
+    Failed {
+        error: String,
+        #[serde(default)]
+        terminal_reason: TaskTerminalReason,
+    },
     Cancelled,
-    Rejected { reason: String },
+    Rejected {
+        reason: String,
+        #[serde(default = "default_rejected_terminal_reason")]
+        terminal_reason: TaskTerminalReason,
+    },
 }
 
 /// Terminal result returned by a host task executor.
@@ -91,7 +110,10 @@ pub enum TaskExecutionState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskExecutorOutcome {
     Completed,
-    Failed(String),
+    Failed {
+        error: String,
+        terminal_reason: TaskTerminalReason,
+    },
     Cancelled,
     WaitingForHuman,
 }
