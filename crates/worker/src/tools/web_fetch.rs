@@ -205,19 +205,24 @@ impl WebFetchTool {
                 .ok()
                 .filter(|body| !body.trim().is_empty())
                 .unwrap_or_else(|| status.canonical_reason().unwrap_or("Unknown").to_string());
-            return Ok(ToolResult::failure(format!(
-                "Firecrawl HTTP {}: {error}",
-                status.as_u16()
+            return Ok(ToolResult::failure(firecrawl_error_message(
+                status.as_u16(),
+                &error,
+                status.is_server_error(),
             )));
         }
 
         let response: FirecrawlScrapeResponse = response.json().await?;
         if !response.success {
-            return Ok(ToolResult::failure(
-                response
-                    .error
-                    .unwrap_or_else(|| "Firecrawl scrape failed".to_string()),
-            ));
+            let error = response
+                .error
+                .unwrap_or_else(|| "Firecrawl scrape failed".to_string());
+            let message = if error.contains("SCRAPE_ALL_ENGINES_FAILED") {
+                format!("{error}\n\n{FIRECRAWL_FALLBACK_HINT}")
+            } else {
+                error
+            };
+            return Ok(ToolResult::failure(message));
         }
 
         let markdown = response
@@ -231,6 +236,17 @@ impl WebFetchTool {
         };
 
         Ok(ToolResult::success(self.truncate_response(&markdown)))
+    }
+}
+
+const FIRECRAWL_FALLBACK_HINT: &str = "Do not retry the same URL on a Firecrawl 500. Fallbacks: use mcp_get_filing_content or mcp_get_filing_sections for SEC filings, mcp_alphai_article for AlphAI items, or fetch directly via shell with python3 urllib.request. Retry at most once, and only on a different URL.";
+
+fn firecrawl_error_message(status_code: u16, error: &str, server_error: bool) -> String {
+    let base = format!("Firecrawl HTTP {status_code}: {error}");
+    if server_error || error.contains("SCRAPE_ALL_ENGINES_FAILED") {
+        format!("{base}\n\n{FIRECRAWL_FALLBACK_HINT}")
+    } else {
+        base
     }
 }
 
@@ -308,6 +324,10 @@ impl Tool for WebFetchTool {
          HTML pages are automatically converted to readable text unless raw=true. \
          JSON, plain text, and CSV responses are returned as-is. Set raw=true to skip \
          Only GET requests; follows redirects. \
+         If Firecrawl returns HTTP 5xx or SCRAPE_ALL_ENGINES_FAILED, do not retry the same URL: \
+         retry at most once on a different URL and use the fallback tools named in the error \
+         (SEC filings: mcp_get_filing_content / mcp_get_filing_sections; AlphAI items: \
+         mcp_alphai_article; otherwise python3 urllib.request via shell). \
          Security: allowlist-only hosts, no local/private hosts unless explicitly enabled and allowlisted."
     }
 
@@ -367,7 +387,7 @@ impl Tool for WebFetchTool {
                 return match self.fetch_with_firecrawl(&url).await {
                     Ok(result) => Ok(result),
                     Err(error) => Ok(ToolResult::failure(format!(
-                        "Firecrawl request failed: {error}"
+                        "Firecrawl request failed: {error}\n\n{FIRECRAWL_FALLBACK_HINT}"
                     ))),
                 };
             }
@@ -820,6 +840,63 @@ mod tests {
         assert_eq!(web_fetch_body_mode("application/csv"), Some("plain"));
         assert_eq!(web_fetch_body_mode("text/plain"), Some("plain"));
         assert_eq!(web_fetch_body_mode("image/png"), None);
+    }
+
+    #[test]
+    fn firecrawl_errors_include_fallback_hint_only_for_server_failures() {
+        let server = firecrawl_error_message(500, r#"{"error":"SCRAPE_ALL_ENGINES_FAILED"}"#, true);
+        assert!(server.contains("Firecrawl HTTP 500"));
+        assert!(server.contains("mcp_get_filing_content"));
+        assert!(server.contains("mcp_get_filing_sections"));
+        assert!(server.contains("mcp_alphai_article"));
+        assert!(server.contains("Do not retry the same URL"));
+
+        let bad_request = firecrawl_error_message(400, "bad request", false);
+        assert_eq!(bad_request, "Firecrawl HTTP 400: bad request");
+        assert!(!bad_request.contains("mcp_get_filing_content"));
+    }
+
+    #[tokio::test]
+    async fn local_firecrawl_500_returns_fallback_hint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 8_192];
+            let _ = stream.read(&mut request).await.unwrap();
+            let body = r#"{"error":"SCRAPE_ALL_ENGINES_FAILED"}"#;
+            let response = format!(
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let config = WebFetchConfig {
+            provider: WebFetchProvider::Firecrawl,
+            firecrawl: FirecrawlConfig {
+                base_url: format!("http://{address}"),
+                ..FirecrawlConfig::default()
+            },
+            allowed_hosts: vec!["example.com".into()],
+            ..WebFetchConfig::default()
+        };
+        let security = Arc::new(SecurityPolicy {
+            autonomy: AutonomyLevel::Supervised,
+            ..SecurityPolicy::default()
+        });
+        let tool = WebFetchTool::from_config(security, &config, false);
+
+        let result = tool
+            .execute(json!({"url": "https://example.com/article"}))
+            .await
+            .unwrap();
+
+        server.await.unwrap();
+        assert!(!result.success);
+        let error = result.error.expect("firecrawl error");
+        assert!(error.contains("Firecrawl HTTP 500"));
+        assert!(error.contains("Do not retry the same URL"));
+        assert!(error.contains("mcp_get_filing_content"));
     }
 
     #[tokio::test]

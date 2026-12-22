@@ -19,6 +19,9 @@ pub enum AsyncControlResultStatus {
     Applied,
     Partial,
     NoMatchingOperations,
+    /// Matching operations are still open, but no queued update was ready
+    /// before the wait returned.
+    NoQueuedUpdates,
 }
 
 /// Why an explicitly selected operation was not eligible for a model control.
@@ -52,6 +55,10 @@ pub struct AsyncControlResult<T> {
     /// Actual elapsed seconds for a wait that returned without updates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_seconds: Option<u64>,
+    /// Actionable guidance when a control result is empty or a requested
+    /// operation cannot be awaited directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     /// Requested wait duration before cap enforcement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_seconds: Option<u64>,
@@ -76,6 +83,7 @@ impl<T> AsyncControlResult<T> {
             elapsed_seconds: None,
             requested_seconds: None,
             cap_seconds: None,
+            hint: None,
         }
     }
 
@@ -89,6 +97,7 @@ impl<T> AsyncControlResult<T> {
             elapsed_seconds: None,
             requested_seconds: None,
             cap_seconds: None,
+            hint: None,
         }
     }
 
@@ -99,8 +108,13 @@ impl<T> AsyncControlResult<T> {
         matched_operations: usize,
         elapsed_seconds: u64,
     ) -> Self {
+        let status = if open_operations > 0 {
+            AsyncControlResultStatus::NoQueuedUpdates
+        } else {
+            AsyncControlResultStatus::NoMatchingOperations
+        };
         Self {
-            status: AsyncControlResultStatus::NoMatchingOperations,
+            status,
             results: Vec::new(),
             rejected: Vec::new(),
             open_operations: Some(open_operations),
@@ -108,6 +122,7 @@ impl<T> AsyncControlResult<T> {
             elapsed_seconds: Some(elapsed_seconds),
             requested_seconds: None,
             cap_seconds: None,
+            hint: None,
         }
     }
 
@@ -115,6 +130,12 @@ impl<T> AsyncControlResult<T> {
     pub fn with_wait_cap(mut self, requested_seconds: u64, cap_seconds: u64) -> Self {
         self.requested_seconds = Some(requested_seconds);
         self.cap_seconds = Some(cap_seconds);
+        self
+    }
+
+    /// Attach actionable guidance to an empty or rejected control result.
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
         self
     }
 }
@@ -765,6 +786,17 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("whole number"));
+    }
+
+    #[test]
+    fn empty_wait_status_distinguishes_open_operations_from_no_match() {
+        let open = AsyncControlResult::<()>::no_matching_operations_with_counts(1, 1, 30);
+        assert_eq!(open.status, AsyncControlResultStatus::NoQueuedUpdates);
+        assert_eq!(open.elapsed_seconds, Some(30));
+
+        let none = AsyncControlResult::<()>::no_matching_operations_with_counts(0, 0, 0);
+        assert_eq!(none.status, AsyncControlResultStatus::NoMatchingOperations);
+        assert_eq!(none.elapsed_seconds, Some(0));
     }
 
     #[test]

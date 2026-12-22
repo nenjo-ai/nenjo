@@ -871,19 +871,44 @@ where
                         &terminal_event,
                     ));
                 }
-                events.extend(session_failed_events(
-                    session_id,
+                let retryable_admission = matches!(
                     failure_code,
-                    &error.to_string(),
-                ));
-                events.push(chat_session_upsert_runtime_event(ChatSessionRecord {
-                    session_id,
-                    project: project.clone(),
-                    agent: prepared_agent_for_record.clone(),
-                    project_slug: project_slug.clone(),
-                    agent_name: agent_name.clone(),
-                    status: SessionStatus::Failed,
-                }));
+                    nenjo_events::TaskTerminalReason::QueueTimeout
+                        | nenjo_events::TaskTerminalReason::QueueFull
+                );
+                if retryable_admission {
+                    // Capacity admission is transient. Keep the session
+                    // resumable instead of recording a terminal failure that a
+                    // later retry would have to contradict.
+                    events.push(SessionRuntimeEvent::Transition(SessionTransition {
+                        session_id,
+                        worker_id: worker_id.clone(),
+                        phase: None,
+                        status: SessionStatus::Pending,
+                    }));
+                    events.push(chat_session_upsert_runtime_event(ChatSessionRecord {
+                        session_id,
+                        project: project.clone(),
+                        agent: prepared_agent_for_record.clone(),
+                        project_slug: project_slug.clone(),
+                        agent_name: agent_name.clone(),
+                        status: SessionStatus::Pending,
+                    }));
+                } else {
+                    events.extend(session_failed_events(
+                        session_id,
+                        failure_code,
+                        &error.to_string(),
+                    ));
+                    events.push(chat_session_upsert_runtime_event(ChatSessionRecord {
+                        session_id,
+                        project: project.clone(),
+                        agent: prepared_agent_for_record.clone(),
+                        project_slug: project_slug.clone(),
+                        agent_name: agent_name.clone(),
+                        status: SessionStatus::Failed,
+                    }));
+                }
                 harness.sessions().record_events(lease.clone(), events);
                 if let Err(flush_error) = harness.sessions().flush_events(lease.clone()).await {
                     warn!(error = %flush_error, session = %session_id, "Failed to flush failed chat session events");

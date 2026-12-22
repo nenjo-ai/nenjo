@@ -9,12 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `session_read` includes `last_seq`, `event_count`, and `after_seq_beyond_last` in its envelope so past-end reads are distinguishable from zero-event sessions.
+- `fetch_web_page` returns fallback guidance on Firecrawl HTTP 5xx or `SCRAPE_ALL_ENGINES_FAILED`, and its description documents the retry rule.
+- `wait` reports `no_queued_updates` when matching operations are still open with no queued signal, and `wait(kind=task_execution)` without a registered watch returns an actionable hint instead of an instant empty success.
 - `session_read(full=true)` returns long assistant messages and final outputs uncapped; the default 4000-char cap now marks truncation with an omitted-character count.
 - `inspect(include_transcript=true)` records `model_call_in_progress` heartbeats every 30s during long model calls, with elapsed time and attempt, so ability, delegation, and sub-agent runs are distinguishable from hangs.
 - Turns that cannot complete now emit a `turn_interrupted` event with a reason, and the harness finalizes a stream that closes without a terminal turn event.
 
 ### Changed
 
+- `search(mode=files)` treats `dir/**` and `**` as recursive file patterns, and empty results point out an existing directory prefix with a `dir/**/*` suggestion.
+- Chat sessions keep root admission queue timeout/full failures retryable (`pending`) instead of recording a terminal `session_failed`, and successful completion clears any stale `last_error_summary`/`last_error_code`.
 - The `read` tool returns a typed `{content, truncated, next_start_line, total_lines, truncation_reason, notice}` envelope; truncation notices are no longer spliced into file content and the returned shape is identical for bounded and full reads.
 - Failed task executions carry a structured terminal reason, missed schedule occurrences are recorded as explicit execution history rows, and task records retain `last_error_summary`.
 - Routine lanes that never start because worker capacity admission fails are skipped instead of failing the whole routine; step sessions record the queue wait duration and capacity.

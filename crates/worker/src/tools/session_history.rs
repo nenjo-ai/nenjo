@@ -636,7 +636,7 @@ impl Tool for SessionReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a session's transcript in bounded pages, ordered by sequence number. Returns events with role/text or tool previews plus next_seq for continuation. Long text bodies (assistant messages, ability/delegation/turn final outputs) are capped at 4000 chars and marked with '... [truncated, N chars omitted]'; pass full=true to return them uncapped. Combine with session_list to find sessions."
+        "Read a session's transcript in bounded pages, ordered by sequence number. Returns events with role/text or tool previews plus next_seq for continuation. The envelope also includes last_seq, event_count, and after_seq_beyond_last so a past-end read is distinguishable from a genuine zero-event session. Long text bodies (assistant messages, ability/delegation/turn final outputs) are capped at 4000 chars and marked with '... [truncated, N chars omitted]'; pass full=true to return them uncapped. Combine with session_list to find sessions."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -705,6 +705,15 @@ impl Tool for SessionReadTool {
             .map(|event| transcript_event_row(event, full))
             .collect();
         let next_seq = events.last().map(|event| event.seq);
+        let last_seq = record
+            .summary
+            .last_transcript_seq
+            .max(events.last().map(|event| event.seq).unwrap_or(0));
+        let last_seq = (last_seq > 0).then_some(last_seq);
+        let after_seq_beyond_last = after_seq.is_some_and(|after| match last_seq {
+            Some(last_seq) => after > last_seq,
+            None => false,
+        });
         let output = json!({
             "session_id": session_id,
             "kind": record.kind,
@@ -712,6 +721,9 @@ impl Tool for SessionReadTool {
             "title_or_first_prompt": session_label(&record),
             "events": rows,
             "next_seq": next_seq,
+            "last_seq": last_seq,
+            "event_count": last_seq.unwrap_or(0),
+            "after_seq_beyond_last": after_seq_beyond_last,
         });
         Ok(ToolResult::success(output.to_string()))
     }
@@ -967,6 +979,77 @@ mod tests {
                 .unwrap()
                 .ends_with("... [truncated, 5 chars omitted]")
         );
+    }
+
+    #[tokio::test]
+    async fn session_read_marks_past_end_empty_reads_with_last_seq_and_event_count() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime =
+            std::sync::Arc::new(FileSessionRuntime::new(FileSessionStores::new(temp.path())));
+        let session_id = uuid::Uuid::new_v4();
+        let grant = runtime
+            .acquire_session_lease(SessionLeaseRequest {
+                session_id,
+                worker_id: "test".to_string(),
+                owner_kind: SessionOwnerKind::Chat,
+                ttl: std::time::Duration::from_secs(30),
+            })
+            .await
+            .unwrap();
+        runtime
+            .record_batch(
+                &grant,
+                vec![
+                    SessionRuntimeEvent::SessionUpsert(SessionUpsert {
+                        session_id,
+                        kind: SessionKind::Chat,
+                        status: SessionStatus::Completed,
+                        agent: None,
+                        project: None,
+                        task_id: None,
+                        routine: None,
+                        execution_run_id: None,
+                        parent_session_id: None,
+                        lease: None,
+                        memory_namespace: None,
+                        refs: Default::default(),
+                        metadata: serde_json::Value::Null,
+                    }),
+                    SessionRuntimeEvent::Transcript(nenjo_sessions::SessionTranscriptRecord {
+                        session_id,
+                        turn_id: None,
+                        payload: SessionTranscriptEventPayload::ConversationMessage {
+                            message: ConversationMessage::assistant("hello"),
+                        },
+                    }),
+                ],
+            )
+            .await
+            .unwrap();
+        runtime.release_session_lease(grant).await.unwrap();
+
+        let tool = SessionReadTool { backend: runtime };
+        let past_end = tool
+            .execute(serde_json::json!({ "session_id": session_id, "after_seq": 99 }))
+            .await
+            .unwrap();
+        let past_end_text = past_end.output.text_content();
+        let past_end: serde_json::Value = serde_json::from_str(&past_end_text).unwrap();
+        assert_eq!(past_end["events"], serde_json::json!([]));
+        assert_eq!(past_end["next_seq"], serde_json::Value::Null);
+        assert_eq!(past_end["event_count"], 2);
+        assert_eq!(past_end["last_seq"], 2);
+        assert_eq!(past_end["after_seq_beyond_last"], true);
+
+        let in_range = tool
+            .execute(serde_json::json!({ "session_id": session_id, "after_seq": 1 }))
+            .await
+            .unwrap();
+        let in_range_text = in_range.output.text_content();
+        let in_range: serde_json::Value = serde_json::from_str(&in_range_text).unwrap();
+        assert_eq!(in_range["events"].as_array().unwrap().len(), 1);
+        assert_eq!(in_range["next_seq"], 2);
+        assert_eq!(in_range["after_seq_beyond_last"], false);
     }
 
     #[tokio::test]

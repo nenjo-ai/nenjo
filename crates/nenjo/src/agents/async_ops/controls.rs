@@ -144,7 +144,7 @@ impl Tool for WaitOperationsTool {
     }
 
     fn description(&self) -> &str {
-        "Wait while async operations continue running, then return queued operation signals. A recoverable_tool_error keeps the operation running and recommends waiting rather than stopping and reinvoking it. For video or other media generation, call this with kind=media after the media tool returns job_started; repeat wait until the media operation completes or fails instead of calling the generation tool again for the same request."
+        "Wait while async operations continue running, then return queued operation signals. A recoverable_tool_error keeps the operation running and recommends waiting rather than stopping and reinvoking it. For video or other media generation, call this with kind=media after the media tool returns job_started; repeat wait until the media operation completes or fails instead of calling the generation tool again for the same request. wait is not a sleep: with no matching open operation it returns immediately, and kind=task_execution requires watch_execution_run first (otherwise it returns a hint to watch or poll list_task_execution_runs)."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -162,7 +162,14 @@ impl Tool for WaitOperationsTool {
     /// Wait for a matching operation signal or newly queued user input.
     async fn execute(&self, args: serde_json::Value) -> Result<ToolResult> {
         let parsed: WaitOperationsArgs = serde_json::from_value(args)?;
+        let kind = parsed.kind;
         let result = wait_for_operations(&self.async_ops, parsed).await;
+        if kind == Some(super::AsyncOpKind::TaskExecution) && result.matched_operations == Some(0) {
+            let hint = result.hint.clone().unwrap_or_else(|| {
+                "No local task_execution watch operation is registered. Task executions are not local operations — call watch_execution_run(execution_run_id) first or poll list_task_execution_runs instead of using wait() as a sleep.".to_string()
+            });
+            return Ok(ToolResult::failure(hint));
+        }
         Ok(json_tool(serde_json::json!(result)))
     }
 }
@@ -193,12 +200,15 @@ async fn wait_for_operations(
     let open_operations = manager.open_model_visible_count().await;
     let matched_operations = manager.matching_count(args.kind, AsyncControl::Wait).await;
     if open_operations == 0 || matched_operations == 0 {
-        return AsyncControlResult::no_matching_operations_with_counts(
-            open_operations,
-            matched_operations,
-            0,
-        )
-        .with_wait_cap(args.seconds, super::WAIT_CAP_SECONDS);
+        return with_task_execution_wait_hint(
+            AsyncControlResult::no_matching_operations_with_counts(
+                open_operations,
+                matched_operations,
+                0,
+            )
+            .with_wait_cap(args.seconds, super::WAIT_CAP_SECONDS),
+            args.kind,
+        );
     }
     let wait = manager.wait(args.seconds, filter);
     let result = if let Some(turn_input) = turn_loop::current_turn_input() {
@@ -219,14 +229,30 @@ async fn wait_for_operations(
     if result.updates.is_empty() {
         let open_operations = manager.open_model_visible_count().await;
         let matched_operations = manager.matching_count(args.kind, AsyncControl::Wait).await;
-        return AsyncControlResult::no_matching_operations_with_counts(
-            open_operations,
-            matched_operations,
-            result.elapsed_seconds,
-        )
-        .with_wait_cap(args.seconds, super::WAIT_CAP_SECONDS);
+        return with_task_execution_wait_hint(
+            AsyncControlResult::no_matching_operations_with_counts(
+                open_operations,
+                matched_operations,
+                result.elapsed_seconds,
+            )
+            .with_wait_cap(args.seconds, super::WAIT_CAP_SECONDS),
+            args.kind,
+        );
     }
     AsyncControlResult::from_parts(vec![result], Vec::new())
+}
+
+fn with_task_execution_wait_hint(
+    result: AsyncControlResult<AsyncOpWaitResult>,
+    kind: Option<super::AsyncOpKind>,
+) -> AsyncControlResult<AsyncOpWaitResult> {
+    if kind == Some(super::AsyncOpKind::TaskExecution) && result.matched_operations == Some(0) {
+        result.with_hint(
+            "No local task_execution watch operation is registered. Task executions are not local operations — call watch_execution_run(execution_run_id) first or poll list_task_execution_runs instead of using wait() as a sleep.",
+        )
+    } else {
+        result
+    }
 }
 
 /// Build a fixed control surface regardless of which operations are currently active.
