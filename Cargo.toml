@@ -91,7 +91,7 @@ rand = "0.8.6"
 rand_core = "0.10"
 rayon = "1.11"
 regex = "1.12"
-rquickjs = { version = "0.9", features = ["full", "futures", "parallel"] }
+rquickjs = { version = "0.15", features = ["full", "futures", "parallel"] }
 reqwest = "0.13"
 rustls = { version = "0.23", default-features = false }
 rustls-webpki = "0.103.13"
@@ -105,7 +105,7 @@ tantivy = "0.27.0"
 tempfile = "3.25.0"
 tar = "0.4.46"
 thiserror = "2.0"
-tokio = "1.49"
+tokio = "1.53.3"
 tokio-test = "0.4"
 tokio-util = "0.7"
 toml = "1.0"

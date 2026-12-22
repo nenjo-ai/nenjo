@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::Result;
 use nenjo_tool_api::{Tool, ToolResult};
 use rquickjs::{
-    AsyncContext, AsyncRuntime, Function, Promise, Value, function::Async, function::Rest,
+    AsyncContext, AsyncRuntime, Function, JobError, Promise, Value, function::Async, function::Rest,
 };
 use serde_json::{Map, Number, json};
 use tokio::time::Duration;
@@ -218,7 +218,7 @@ pub async fn run_with_input(
     let args_literal = input
         .map(|value| serde_json::to_string(&value).unwrap_or_else(|_| "undefined".to_string()))
         .unwrap_or_else(|| "undefined".to_string());
-    let body = rquickjs::async_with!(ctx => |ctx| {
+    let body = ctx.async_with(async |ctx| {
         install_context(&ctx, Arc::new(by_name), &catalog, &harness, &install_logs, &install_limits)?;
         let wrapper = format!(
             "globalThis.__nenjo_script_result = (async function(args) {{\n{script}\n}})({args_literal});"
@@ -234,7 +234,7 @@ pub async fn run_with_input(
         }
     });
 
-    let result: Result<anyhow::Result<serde_json::Value>, _> = tokio::select! {
+    let result: Result<Result<anyhow::Result<serde_json::Value>, JobError>, anyhow::Error> = tokio::select! {
         res = body => Ok(res),
         _ = stop.cancelled() => Err(anyhow::anyhow!("script stopped")),
     };
@@ -250,9 +250,17 @@ pub async fn run_with_input(
                 Some(stopped.to_string())
             };
         }
-        Ok(Err(err)) => {
+        Ok(Err(job_error)) => {
             // A deadline-interrupted CPU loop surfaces here as a QuickJS
             // exception from inside the body, not via the stop branch.
+            outcome.timed_out = deadline_fired.load(Ordering::Acquire);
+            outcome.error = if outcome.timed_out {
+                Some(format!("script exceeded wall-clock timeout of {timeout:?}"))
+            } else {
+                Some(job_exception_message(&ctx, &job_error).await)
+            };
+        }
+        Ok(Ok(Err(err))) => {
             outcome.timed_out = deadline_fired.load(Ordering::Acquire);
             outcome.error = if outcome.timed_out {
                 Some(format!("script exceeded wall-clock timeout of {timeout:?}"))
@@ -260,7 +268,7 @@ pub async fn run_with_input(
                 Some(err.to_string())
             };
         }
-        Ok(Ok(value)) => {
+        Ok(Ok(Ok(value))) => {
             let serialized = serde_json::to_string(&value)
                 .unwrap_or_else(|_| "\"<unserializable return value>\"".to_string());
             if serialized.len() > limits.max_output_bytes {
@@ -341,20 +349,33 @@ fn tool_catalog_entry(tool: &Arc<dyn Tool>) -> serde_json::Value {
 
 fn exception_message(ctx: &rquickjs::Ctx<'_>, err: &rquickjs::Error) -> String {
     let pending = ctx.catch();
-    // JS exceptions are usually Error objects with a `message` property.
-    let detail = if let Some(text) = pending.as_string().and_then(|s| s.to_string().ok()) {
-        Some(text)
-    } else if let Some(object) = pending.as_object() {
-        object
-            .get::<_, String>("message")
-            .ok()
-            .filter(|message| !message.is_empty())
-    } else {
-        None
-    };
-    match detail {
+    match value_exception_detail(&pending) {
         Some(detail) => format!("{err}: {detail}"),
         None => err.to_string(),
+    }
+}
+
+// JS exceptions are usually Error objects with a `message` property.
+fn value_exception_detail(value: &Value<'_>) -> Option<String> {
+    if let Some(text) = value.as_string().and_then(|s| s.to_string().ok()) {
+        return Some(text);
+    }
+    value
+        .as_object()
+        .and_then(|object| object.get::<_, String>("message").ok())
+        .filter(|message| !message.is_empty())
+}
+
+async fn job_exception_message(ctx: &AsyncContext, job_error: &JobError) -> String {
+    let detail = ctx
+        .with(|ctx| {
+            let value = job_error.into_value(&ctx).ok()?;
+            value_exception_detail(&value)
+        })
+        .await;
+    match detail {
+        Some(detail) => format!("{job_error}: {detail}"),
+        None => job_error.to_string(),
     }
 }
 
