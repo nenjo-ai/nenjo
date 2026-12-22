@@ -624,6 +624,7 @@ async fn bridge_transcript<P: ProviderRuntime>(child: &ChildRuntimeHandle<P>, ev
         | TurnEvent::ModelCapacityWaiting { .. }
         | TurnEvent::ModelCapacityAcquired { .. }
         | TurnEvent::ProviderRetryScheduled { .. }
+        | TurnEvent::ModelCallInProgress { .. }
         | TurnEvent::ModelRequestCompleted { .. }
         | TurnEvent::HookActivated { .. }
         | TurnEvent::HookStarted { .. }
@@ -636,7 +637,8 @@ async fn bridge_transcript<P: ProviderRuntime>(child: &ChildRuntimeHandle<P>, ev
         | TurnEvent::ContextUsage { .. }
         | TurnEvent::Paused
         | TurnEvent::Resumed
-        | TurnEvent::Done { .. } => {}
+        | TurnEvent::Done { .. }
+        | TurnEvent::TurnInterrupted { .. } => {}
     }
 }
 

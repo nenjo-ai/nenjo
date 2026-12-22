@@ -53,6 +53,13 @@ pub(crate) fn summarize_turn_event(event: &nenjo::TurnEvent) -> String {
         nenjo::TurnEvent::ModelRequestCompleted { request_id, .. } => {
             format!("model_request_completed(request={request_id})")
         }
+        nenjo::TurnEvent::ModelCallInProgress {
+            request_id,
+            elapsed_seconds,
+            attempt,
+        } => format!(
+            "model_call_in_progress(request={request_id}, elapsed_seconds={elapsed_seconds}, attempt={attempt})"
+        ),
         nenjo::TurnEvent::AbilityStarted {
             call_id,
             ability_tool_name,
@@ -229,5 +236,8 @@ pub(crate) fn summarize_turn_event(event: &nenjo::TurnEvent) -> String {
             output.tool_calls,
             output.messages.len()
         ),
+        nenjo::TurnEvent::TurnInterrupted { reason } => {
+            format!("turn_interrupted(reason_len={})", reason.len())
+        }
     }
 }

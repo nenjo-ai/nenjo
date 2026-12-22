@@ -1919,7 +1919,15 @@ async fn worker_factory_registers_assigned_package_script_tools() {
     assert!(result.success, "script failed: {:?}", result.error);
     let envelope: serde_json::Value = serde_json::from_str(&result.output.text_content()).unwrap();
     assert_eq!(envelope["result"]["sum"], serde_json::json!(3));
-    assert_eq!(envelope["result"]["file"], serde_json::json!("2"));
+    // `read` now returns a typed envelope; the file text lives in `content`.
+    assert_eq!(
+        envelope["result"]["file"]["content"],
+        serde_json::json!("2")
+    );
+    assert_eq!(
+        envelope["result"]["file"]["truncated"],
+        serde_json::json!(false)
+    );
     assert_eq!(envelope["log"], serde_json::json!(["summing"]));
 
     // The interactive script tool must not expose package script tools as a

@@ -33,7 +33,7 @@ impl Tool for FileReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a bounded range of lines from a file in the scoped workspace. Reads start at line 1 and return at most 500 lines by default; use start_line and line_count to continue through large files."
+        "Read a bounded range of lines from a file in the scoped workspace. Reads start at line 1 and return at most 500 lines by default; use start_line and line_count to continue through large files. Returns a JSON envelope {content, truncated, next_start_line, total_lines, truncation_reason, notice}: content is always the raw selected text (no truncation notice is spliced into it), and the returned shape is identical whether or not the read was truncated. When truncated, pass start_line=next_start_line to continue."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -149,9 +149,11 @@ impl Tool for FileReadTool {
 
         match tokio::fs::read_to_string(&resolved_path).await {
             Ok(contents) => match render_line_range(&contents, start_line, line_count) {
-                Ok(output) => Ok(ToolResult {
+                Ok(rendered) => Ok(ToolResult {
                     success: true,
-                    output: output.into(),
+                    output: serde_json::to_string(&rendered)
+                        .expect("read envelope is always serializable")
+                        .into(),
                     error: None,
                 }),
                 Err(error) => Ok(ToolResult {
@@ -188,11 +190,26 @@ fn parse_positive_usize(
     Ok(value)
 }
 
+/// Typed result of one bounded line read.
+///
+/// `content` never contains a truncation marker, so JSON/CSV payloads stay
+/// intact and the returned type is stable regardless of whether truncation
+/// occurred. Callers continue with `next_start_line`.
+#[derive(Debug, Clone, serde::Serialize)]
+struct ReadRangeEnvelope {
+    content: String,
+    truncated: bool,
+    next_start_line: Option<usize>,
+    total_lines: usize,
+    truncation_reason: Option<&'static str>,
+    notice: Option<String>,
+}
+
 fn render_line_range(
     contents: &str,
     start_line: usize,
     line_count: usize,
-) -> Result<String, String> {
+) -> Result<ReadRangeEnvelope, String> {
     let total_lines = contents.lines().count();
     if !contents.is_empty() && start_line > total_lines {
         return Err(format!(
@@ -200,7 +217,7 @@ fn render_line_range(
         ));
     }
 
-    let mut output: String = contents
+    let mut content: String = contents
         .split_inclusive('\n')
         .skip(start_line - 1)
         .take(line_count)
@@ -210,27 +227,40 @@ fn render_line_range(
         .saturating_sub(1)
         .min(total_lines);
     let has_more_lines = last_selected_line < total_lines;
-    let mut byte_truncated = false;
-    if output.len() > MAX_OUTPUT_BYTES {
-        output.truncate(output.floor_char_boundary(MAX_OUTPUT_BYTES));
-        byte_truncated = true;
-    }
-    if has_more_lines || byte_truncated {
-        if !output.ends_with('\n') {
-            output.push('\n');
+    let mut next_start_line = has_more_lines.then(|| last_selected_line + 1);
+    let mut truncation_reason = has_more_lines.then_some("line_count");
+    let mut notice = None;
+
+    if content.len() > MAX_OUTPUT_BYTES {
+        content.truncate(content.floor_char_boundary(MAX_OUTPUT_BYTES));
+        // Drop a partially captured trailing line so the payload ends on a line
+        // boundary and the continuation cursor is exact.
+        if !content.ends_with('\n')
+            && let Some(last_newline) = content.rfind('\n')
+        {
+            content.truncate(last_newline + 1);
         }
-        if byte_truncated {
-            output.push_str(&format!(
-                "... [output bounded at {MAX_OUTPUT_BYTES} bytes; request a narrower line range or use search]"
-            ));
-        } else {
-            output.push_str(&format!(
-                "... [output bounded; file has {total_lines} lines. Continue with start_line={}]",
-                last_selected_line + 1
-            ));
-        }
+        let kept_lines = content.matches('\n').count();
+        next_start_line = (kept_lines > 0).then(|| start_line + kept_lines);
+        truncation_reason = Some("max_output_bytes");
+        notice = Some(format!(
+            "output truncated at {MAX_OUTPUT_BYTES} bytes; request a narrower line range or use search"
+        ));
+    } else if has_more_lines {
+        notice = Some(format!(
+            "output bounded; file has {total_lines} lines. Continue with start_line={}",
+            last_selected_line + 1
+        ));
     }
-    Ok(output)
+
+    Ok(ReadRangeEnvelope {
+        content,
+        truncated: truncation_reason.is_some(),
+        next_start_line,
+        total_lines,
+        truncation_reason,
+        notice,
+    })
 }
 
 #[cfg(test)]
@@ -284,6 +314,10 @@ mod tests {
         assert_eq!(schema["properties"]["line_count"]["maximum"], 2000);
     }
 
+    fn read_envelope(result: &crate::tools::ToolResult) -> serde_json::Value {
+        serde_json::from_str(&result.output.text_content()).expect("read returns JSON envelope")
+    }
+
     #[tokio::test]
     async fn file_read_existing_file() {
         let temp = temp_workspace();
@@ -295,7 +329,11 @@ mod tests {
         let tool = FileReadTool::new(test_security(dir.clone()));
         let result = tool.execute(json!({"path": "test.txt"})).await.unwrap();
         assert!(result.success);
-        assert_eq!(result.output, "hello world");
+        let envelope = read_envelope(&result);
+        assert_eq!(envelope["content"], "hello world");
+        assert_eq!(envelope["truncated"], false);
+        assert_eq!(envelope["next_start_line"], serde_json::Value::Null);
+        assert_eq!(envelope["total_lines"], 1);
         assert!(result.error.is_none());
     }
 
@@ -318,9 +356,17 @@ mod tests {
             .unwrap();
 
         assert!(result.success);
-        assert_eq!(
-            result.output,
-            "two\nthree\n... [output bounded; file has 4 lines. Continue with start_line=4]"
+        let envelope = read_envelope(&result);
+        assert_eq!(envelope["content"], "two\nthree\n");
+        assert_eq!(envelope["truncated"], true);
+        assert_eq!(envelope["next_start_line"], 4);
+        assert_eq!(envelope["total_lines"], 4);
+        assert_eq!(envelope["truncation_reason"], "line_count");
+        assert!(
+            envelope["notice"]
+                .as_str()
+                .unwrap()
+                .contains("Continue with start_line=4")
         );
     }
 
@@ -347,9 +393,18 @@ mod tests {
         let contents = "x".repeat(MAX_OUTPUT_BYTES + 1);
         let output = render_line_range(&contents, 1, 1).unwrap();
 
-        assert!(output.contains("output bounded at 262144 bytes"));
-        assert!(output.contains("use search"));
-        assert!(!output.contains("Continue with start_line=1"));
+        assert_eq!(output.content.len(), MAX_OUTPUT_BYTES);
+        assert_eq!(output.truncation_reason, Some("max_output_bytes"));
+        assert!(output.truncated);
+        assert_eq!(output.next_start_line, None);
+        assert!(
+            output
+                .notice
+                .as_deref()
+                .unwrap()
+                .contains("output truncated at 262144 bytes")
+        );
+        assert!(output.notice.as_deref().unwrap().contains("use search"));
     }
 
     #[tokio::test]
@@ -422,7 +477,7 @@ mod tests {
         let result = tool.execute(json!({"path": "test.txt"})).await.unwrap();
 
         assert!(result.success);
-        assert_eq!(result.output, "readonly ok");
+        assert_eq!(read_envelope(&result)["content"], "readonly ok");
     }
 
     #[tokio::test]
@@ -441,7 +496,10 @@ mod tests {
         let tool = FileReadTool::new(test_security(dir.clone()));
         let result = tool.execute(json!({"path": "empty.txt"})).await.unwrap();
         assert!(result.success);
-        assert_eq!(result.output, "");
+        let envelope = read_envelope(&result);
+        assert_eq!(envelope["content"], "");
+        assert_eq!(envelope["truncated"], false);
+        assert_eq!(envelope["total_lines"], 0);
     }
 
     #[tokio::test]
@@ -461,7 +519,57 @@ mod tests {
             .await
             .unwrap();
         assert!(result.success);
-        assert_eq!(result.output, "deep content");
+        assert_eq!(read_envelope(&result)["content"], "deep content");
+    }
+
+    #[tokio::test]
+    async fn bounded_and_full_json_reads_return_the_same_parseable_shape() {
+        let temp = temp_workspace();
+        let dir = temp.path().to_path_buf();
+        let json_body = serde_json::json!({
+            "rows": (0..200).map(|i| serde_json::json!({ "id": i, "value": "x" })).collect::<Vec<_>>()
+        });
+        let serialized = serde_json::to_string_pretty(&json_body).unwrap();
+        tokio::fs::write(dir.join("payload.json"), &serialized)
+            .await
+            .unwrap();
+
+        let tool = FileReadTool::new(test_security(dir));
+        // Default 500-line read is truncated; 2000-line read returns the whole file.
+        let bounded = tool.execute(json!({"path": "payload.json"})).await.unwrap();
+        let full = tool
+            .execute(json!({"path": "payload.json", "line_count": 2000}))
+            .await
+            .unwrap();
+
+        assert!(bounded.success && full.success);
+        let bounded_env = read_envelope(&bounded);
+        let full_env = read_envelope(&full);
+        assert_eq!(bounded_env["truncated"], true);
+        assert_eq!(full_env["truncated"], false);
+
+        // Same typed envelope for both; the payload stays pure JSON so callers
+        // can parse `content` without probing the returned type.
+        for env in [&bounded_env, &full_env] {
+            assert!(env["content"].is_string());
+            assert!(env["truncated"].is_boolean());
+            assert!(env.get("next_start_line").is_some());
+        }
+        assert!(
+            serde_json::from_str::<serde_json::Value>(bounded_env["content"].as_str().unwrap())
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<serde_json::Value>(full_env["content"].as_str().unwrap())
+                .is_ok()
+        );
+        // The bounded content must not have the notice spliced into the payload.
+        assert!(
+            !bounded_env["content"]
+                .as_str()
+                .unwrap()
+                .contains("output bounded")
+        );
     }
 
     #[cfg(unix)]

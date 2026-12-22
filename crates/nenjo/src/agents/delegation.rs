@@ -647,6 +647,7 @@ where
         | TurnEvent::ModelCapacityWaiting { .. }
         | TurnEvent::ModelCapacityAcquired { .. }
         | TurnEvent::ProviderRetryScheduled { .. }
+        | TurnEvent::ModelCallInProgress { .. }
         | TurnEvent::HookStarted { .. }
         | TurnEvent::HookActivated { .. }
         | TurnEvent::HookCompleted { .. }
@@ -662,6 +663,9 @@ where
         // Delegated model output is already accumulated by the child runner and returned as one
         // completed TurnOutput. Keep provider token deltas inside that child boundary.
         TurnEvent::AssistantTextDelta { .. } | TurnEvent::AssistantReasoningDelta { .. } => {}
+        // A child interruption is surfaced to the parent as an async-operation
+        // failure/completion, not as the parent turn's own terminal event.
+        TurnEvent::TurnInterrupted { .. } => {}
         TurnEvent::TranscriptMessage { .. } => {}
     }
 }
@@ -748,6 +752,25 @@ async fn bridge_delegation_transcript(
                 )
                 .await;
         }
+        TurnEvent::ModelCallInProgress {
+            elapsed_seconds,
+            attempt,
+            ..
+        } => {
+            handle
+                .transcript(
+                    AsyncOperationTranscriptEvent::ModelCallInProgress {
+                        summary: format!(
+                            "model call in progress ({elapsed_seconds}s elapsed, attempt {attempt})"
+                        ),
+                        elapsed_seconds: *elapsed_seconds,
+                        attempt: *attempt,
+                    },
+                    events_tx.clone(),
+                )
+                .await;
+            return;
+        }
         TurnEvent::TranscriptMessage { message } => {
             let transcript = match message {
                 nenjo_models::ConversationMessage::Chat(chat) => {
@@ -793,7 +816,8 @@ async fn bridge_delegation_transcript(
         | TurnEvent::ContextUsage { .. }
         | TurnEvent::Paused
         | TurnEvent::Resumed
-        | TurnEvent::Done { .. } => {}
+        | TurnEvent::Done { .. }
+        | TurnEvent::TurnInterrupted { .. } => {}
     }
 }
 

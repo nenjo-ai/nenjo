@@ -130,6 +130,25 @@ fn emit_provider_tool_end(
     );
 }
 
+/// How often a pending model call emits a progress heartbeat.
+const MODEL_CALL_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+fn emit_model_call_heartbeat(
+    events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
+    request_id: &str,
+    elapsed: Duration,
+    attempt: u32,
+) {
+    emit_event(
+        events_tx,
+        TurnEvent::ModelCallInProgress {
+            request_id: request_id.to_string(),
+            elapsed_seconds: elapsed.as_secs(),
+            attempt,
+        },
+    );
+}
+
 async fn chat_with_provider_stream<P>(
     provider: &P,
     request: ChatRequest<'_>,
@@ -138,6 +157,7 @@ async fn chat_with_provider_stream<P>(
     request_id: &str,
     events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
     cancel: &CancellationToken,
+    attempt: u32,
 ) -> anyhow::Result<(
     nenjo_models::ChatResponse,
     HashSet<String>,
@@ -156,12 +176,27 @@ where
     let mut started_provider_tools = HashSet::new();
     let mut completed_provider_tools = HashSet::new();
     let mut emitted_text_delta = false;
-    let provider_request_started_at = Instant::now();
+    let provider_request_started_at = tokio::time::Instant::now();
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + MODEL_CALL_HEARTBEAT_INTERVAL,
+        MODEL_CALL_HEARTBEAT_INTERVAL,
+    );
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
                 anyhow::bail!("execution cancelled");
+            }
+            _ = heartbeat.tick() => {
+                let elapsed = provider_request_started_at.elapsed();
+                debug!(
+                    request_id,
+                    elapsed_seconds = elapsed.as_secs(),
+                    attempt,
+                    "Streaming model request still pending"
+                );
+                emit_model_call_heartbeat(events_tx, request_id, elapsed, attempt);
             }
             Some(event) = stream_rx.recv() => {
                 match event {
@@ -357,6 +392,7 @@ struct ProviderChatExecution<'a> {
     events_tx: Option<&'a mpsc::UnboundedSender<TurnEvent>>,
     cancel: &'a CancellationToken,
     delivery: ProviderResponseDelivery,
+    attempt: u32,
 }
 
 async fn chat_with_provider<P>(
@@ -381,21 +417,30 @@ where
                 request.ensure_artifacts_prepared()?;
                 let response = provider.chat(request, model, temperature);
                 tokio::pin!(response);
-                let started = Instant::now();
-                let progress_interval = Duration::from_secs(30);
+                let started = tokio::time::Instant::now();
                 let mut progress = tokio::time::interval_at(
-                    tokio::time::Instant::now() + progress_interval,
-                    progress_interval,
+                    tokio::time::Instant::now() + MODEL_CALL_HEARTBEAT_INTERVAL,
+                    MODEL_CALL_HEARTBEAT_INTERVAL,
                 );
                 progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let response = loop {
                     tokio::select! {
                         _ = execution.cancel.cancelled() => anyhow::bail!("execution cancelled"),
                         response = &mut response => break response?,
-                        _ = progress.tick() => debug!(
-                            elapsed_seconds = started.elapsed().as_secs(),
-                            "Buffered model request still pending (including provider admission and retries)"
-                        ),
+                        _ = progress.tick() => {
+                            let elapsed = started.elapsed();
+                            debug!(
+                                elapsed_seconds = elapsed.as_secs(),
+                                attempt = execution.attempt,
+                                "Buffered model request still pending (including provider admission and retries)"
+                            );
+                            emit_model_call_heartbeat(
+                                execution.events_tx,
+                                execution.request_id,
+                                elapsed,
+                                execution.attempt,
+                            );
+                        }
                     }
                 };
                 Ok((response, HashSet::new(), HashSet::new(), false))
@@ -409,6 +454,7 @@ where
                     execution.request_id,
                     execution.events_tx,
                     execution.cancel,
+                    execution.attempt,
                 )
                 .await
             }
@@ -667,10 +713,16 @@ where
             .iter()
             .any(|tool| tool.name() == required_tool && tool.is_terminal())
     {
-        return Err(TurnLoopError::RequiredCompletionToolUnavailable {
+        let error = TurnLoopError::RequiredCompletionToolUnavailable {
             tool: required_tool,
-        }
-        .into());
+        };
+        emit_event(
+            events_tx.as_ref(),
+            TurnEvent::TurnInterrupted {
+                reason: error.to_string(),
+            },
+        );
+        return Err(error.into());
     }
     let cancel = agent.runtime.execution_cancel.clone();
     let local_tool_specs = agent.execution_local_tool_specs().await?;
@@ -704,6 +756,7 @@ where
     let nested_input_baseline = nested_usage.input_tokens.load(Ordering::Relaxed);
     let nested_output_baseline = nested_usage.output_tokens.load(Ordering::Relaxed);
 
+    let terminal_events_tx = events_tx.clone();
     let run_result = CURRENT_NESTED_TOKEN_USAGE
         .scope(nested_usage.clone(), async {
             CURRENT_HOOK_RUNTIME
@@ -966,6 +1019,7 @@ where
                     }
                 }
                 let mut overflow_retried = false;
+                let mut model_attempt: u32 = 0;
                 let (
                     (
                         mut response,
@@ -975,6 +1029,7 @@ where
                     ),
                     model_request_id,
                 ) = loop {
+                    model_attempt = model_attempt.saturating_add(1);
                     let request_messages = prepared_model_artifacts
                         .as_ref()
                         .map_or(messages.as_slice(), |prepared| {
@@ -1029,6 +1084,7 @@ where
                                 events_tx: events_tx.as_ref(),
                                 cancel: &cancel,
                                 delivery: response_delivery,
+                                attempt: model_attempt,
                             },
                         )
                         .await;
@@ -1558,6 +1614,19 @@ where
                 .await
         })
         .await;
+
+    // Every turn must end with a terminal event. The success path emits
+    // `Done` inside the loop; any error exit (provider error, max turns,
+    // cancellation, lost required tool) is finalized here as an interrupted
+    // turn so a transcript never dangles after a tool result.
+    if let Err(error) = &run_result {
+        emit_event(
+            terminal_events_tx.as_ref(),
+            TurnEvent::TurnInterrupted {
+                reason: error.to_string(),
+            },
+        );
+    }
 
     nested_usage.run_depth.fetch_sub(1, Ordering::Relaxed);
     run_result
@@ -2101,6 +2170,7 @@ mod tests {
                 events_tx: Some(&events_tx),
                 cancel: &cancel,
                 delivery: ProviderResponseDelivery::Buffered,
+                attempt: 1,
             },
         )
         .await
@@ -2121,6 +2191,7 @@ mod tests {
                 events_tx: Some(&events_tx),
                 cancel: &cancel,
                 delivery: ProviderResponseDelivery::Streaming,
+                attempt: 1,
             },
         )
         .await
@@ -2133,5 +2204,69 @@ mod tests {
             events_rx.try_recv(),
             Ok(TurnEvent::AssistantTextDelta { delta, .. }) if delta == "partial"
         ));
+    }
+
+    struct SlowProvider {
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for SlowProvider {
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: f64,
+        ) -> anyhow::Result<nenjo_models::ChatResponse> {
+            tokio::time::sleep(self.delay).await;
+            Ok(DeliveryProbe::response())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn buffered_model_call_emits_heartbeat_while_pending() {
+        let provider = SlowProvider {
+            delay: Duration::from_secs(75),
+        };
+        let messages = vec![ConversationMessage::user("hello")];
+        let request = ChatRequest {
+            messages: &messages,
+            tools: None,
+            native_tools: None,
+            prepared_artifacts: None,
+        };
+        let cancel = CancellationToken::new();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+
+        chat_with_provider(
+            &provider,
+            request,
+            "model",
+            0.0,
+            ProviderChatExecution {
+                request_id: "req-slow",
+                events_tx: Some(&events_tx),
+                cancel: &cancel,
+                delivery: ProviderResponseDelivery::Buffered,
+                attempt: 2,
+            },
+        )
+        .await
+        .expect("slow buffered response");
+
+        let mut heartbeats = Vec::new();
+        while let Ok(event) = events_rx.try_recv() {
+            if let TurnEvent::ModelCallInProgress {
+                request_id,
+                elapsed_seconds,
+                attempt,
+            } = event
+            {
+                heartbeats.push((request_id, elapsed_seconds, attempt));
+            }
+        }
+        assert_eq!(heartbeats.len(), 2, "heartbeats: {heartbeats:?}");
+        assert_eq!(heartbeats[0], ("req-slow".to_string(), 30, 2));
+        assert_eq!(heartbeats[1], ("req-slow".to_string(), 60, 2));
     }
 }

@@ -64,6 +64,7 @@ fn parent_event(mut event: TurnEvent, call_id: &str) -> Option<TurnEvent> {
         | TurnEvent::ContextUsage { .. }
         | TurnEvent::ModelCapacityWaiting { .. }
         | TurnEvent::ModelCapacityAcquired { .. }
+        | TurnEvent::ModelCallInProgress { .. }
         | TurnEvent::AsyncOperationEvent { .. }
         | TurnEvent::AsyncOperationTranscript { .. } => {}
         TurnEvent::AssistantTextDelta { .. }
@@ -79,7 +80,8 @@ fn parent_event(mut event: TurnEvent, call_id: &str) -> Option<TurnEvent> {
         | TurnEvent::SubAgentTranscript { .. }
         | TurnEvent::Paused
         | TurnEvent::Resumed
-        | TurnEvent::Done { .. } => return None,
+        | TurnEvent::Done { .. }
+        | TurnEvent::TurnInterrupted { .. } => return None,
     }
     Some(event)
 }
@@ -139,6 +141,25 @@ pub(super) async fn bridge_ability_transcript(
                 )
                 .await;
         }
+        TurnEvent::ModelCallInProgress {
+            elapsed_seconds,
+            attempt,
+            ..
+        } => {
+            handle
+                .transcript(
+                    AsyncOperationTranscriptEvent::ModelCallInProgress {
+                        summary: format!(
+                            "model call in progress ({elapsed_seconds}s elapsed, attempt {attempt})"
+                        ),
+                        elapsed_seconds: *elapsed_seconds,
+                        attempt: *attempt,
+                    },
+                    events_tx.clone(),
+                )
+                .await;
+            return;
+        }
         TurnEvent::TranscriptMessage { message } => {
             let transcript = match message {
                 nenjo_models::ConversationMessage::Chat(chat) => {
@@ -184,7 +205,8 @@ pub(super) async fn bridge_ability_transcript(
         | TurnEvent::ContextUsage { .. }
         | TurnEvent::Paused
         | TurnEvent::Resumed
-        | TurnEvent::Done { .. } => {}
+        | TurnEvent::Done { .. }
+        | TurnEvent::TurnInterrupted { .. } => {}
     }
 }
 

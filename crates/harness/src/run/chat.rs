@@ -709,6 +709,7 @@ where
         let prepared_agent_for_record = agent;
         let lease_renewal = harness.sessions().spawn_lease_renewer(lease.clone());
         let mut cancellation_requested = false;
+        let mut saw_terminal_turn_event = false;
 
         loop {
             tokio::select! {
@@ -716,6 +717,12 @@ where
                     match event {
                         Some(ev) => {
                             let ev = ev.map_deltas(Into::into);
+                            saw_terminal_turn_event = saw_terminal_turn_event
+                                || matches!(
+                                    ev,
+                                    nenjo::TurnEvent::Done { .. }
+                                        | nenjo::TurnEvent::TurnInterrupted { .. }
+                                );
                             let session_event_context = TurnEventContext {
                                 session_id,
                                 turn_id: Some(turn_id),
@@ -793,6 +800,13 @@ where
         }
 
         lease_renewal.cancel();
+        let terminal_context = || TurnEventContext {
+            session_id,
+            turn_id: Some(turn_id),
+            agent_id,
+            agent_name: Some(agent_name.clone()),
+            recorded_at: Utc::now(),
+        };
         let output = match handle.output().await {
             Ok(output) => output,
             Err(error) => {
@@ -802,8 +816,20 @@ where
                     &error.to_string(),
                 )
                 .await;
-                let mut events =
-                    session_failed_events(session_id, failure_code, &error.to_string());
+                let mut events = Vec::new();
+                if !saw_terminal_turn_event {
+                    events.extend(session_runtime_events_from_turn_event(
+                        &terminal_context(),
+                        &nenjo::TurnEvent::TurnInterrupted {
+                            reason: error.to_string(),
+                        },
+                    ));
+                }
+                events.extend(session_failed_events(
+                    session_id,
+                    failure_code,
+                    &error.to_string(),
+                ));
                 events.push(chat_session_upsert_runtime_event(ChatSessionRecord {
                     session_id,
                     project: project.clone(),
@@ -822,6 +848,15 @@ where
                 return Err(error.into());
             }
         };
+        if !saw_terminal_turn_event {
+            let events = session_runtime_events_from_turn_event(
+                &terminal_context(),
+                &nenjo::TurnEvent::Done {
+                    output: output.clone(),
+                },
+            );
+            harness.sessions().record_events(lease.clone(), events);
+        }
         harness.sessions().record_events(
             lease.clone(),
             vec![

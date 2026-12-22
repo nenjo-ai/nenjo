@@ -789,6 +789,7 @@ pub fn transcript_payloads_from_turn_event(
         | nenjo::TurnEvent::ModelCapacityWaiting { .. }
         | nenjo::TurnEvent::ModelCapacityAcquired { .. }
         | nenjo::TurnEvent::ProviderRetryScheduled { .. }
+        | nenjo::TurnEvent::ModelCallInProgress { .. }
         | nenjo::TurnEvent::ModelRequestCompleted { .. } => Vec::new(),
         nenjo::TurnEvent::AbilityStarted {
             call_id,
@@ -874,6 +875,11 @@ pub fn transcript_payloads_from_turn_event(
         nenjo::TurnEvent::Done { output } => vec![SessionTranscriptEventPayload::TurnCompleted {
             final_output: preview(&output.text),
         }],
+        nenjo::TurnEvent::TurnInterrupted { reason } => {
+            vec![SessionTranscriptEventPayload::TurnInterrupted {
+                reason: reason.clone(),
+            }]
+        }
         nenjo::TurnEvent::HookActivated { .. }
         | nenjo::TurnEvent::HookStarted { .. }
         | nenjo::TurnEvent::HookCompleted { .. }
@@ -900,6 +906,7 @@ pub fn trace_events_from_turn_event(
         | nenjo::TurnEvent::ModelCapacityWaiting { .. }
         | nenjo::TurnEvent::ModelCapacityAcquired { .. }
         | nenjo::TurnEvent::ProviderRetryScheduled { .. }
+        | nenjo::TurnEvent::ModelCallInProgress { .. }
         | nenjo::TurnEvent::ModelRequestCompleted { .. } => Vec::new(),
         nenjo::TurnEvent::AbilityStarted {
             call_id,
@@ -1192,6 +1199,18 @@ pub fn trace_events_from_turn_event(
                 ..TraceEventFields::default()
             },
         )],
+        nenjo::TurnEvent::TurnInterrupted { reason } => vec![trace_event(
+            context,
+            TracePhase::Failed,
+            None,
+            Some(false),
+            Some(preview(reason)),
+            serde_json::json!({ "reason": reason }),
+            TraceEventFields {
+                error_preview: Some(reason.clone()),
+                ..TraceEventFields::default()
+            },
+        )],
     }
 }
 
@@ -1458,6 +1477,39 @@ mod tests {
             )),
             "context usage should be recorded as a trace event"
         );
+    }
+
+    #[test]
+    fn turn_interrupted_produces_terminal_transcript_and_failed_trace() {
+        let session_id = Uuid::new_v4();
+        let context = TurnEventContext {
+            session_id,
+            turn_id: Some(Uuid::new_v4()),
+            agent_id: None,
+            agent_name: None,
+            recorded_at: Utc::now(),
+        };
+        let event = nenjo::TurnEvent::<String>::TurnInterrupted {
+            reason: "provider unavailable".to_string(),
+        };
+
+        let events = session_runtime_events_from_turn_event(&context, &event);
+
+        assert!(events.iter().any(|event| matches!(
+            event,
+            SessionRuntimeEvent::Transcript(record)
+                if matches!(
+                    &record.payload,
+                    SessionTranscriptEventPayload::TurnInterrupted { reason }
+                        if reason == "provider unavailable"
+                )
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            SessionRuntimeEvent::Trace(trace)
+                if trace.phase == nenjo_sessions::TracePhase::Failed
+                    && trace.success == Some(false)
+        )));
     }
 
     #[test]

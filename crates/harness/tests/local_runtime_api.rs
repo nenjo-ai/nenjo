@@ -1,6 +1,7 @@
 #![cfg(feature = "local-runtime")]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::Utc;
 use nenjo_harness::{
@@ -58,8 +59,12 @@ async fn test_provider()
         .unwrap()
 }
 
-async fn chat_test_provider()
--> Provider<TestModelFactory, NoopToolFactory, nenjo::provider::builder::NoMemory> {
+async fn chat_provider_with_factory<F>(
+    factory: F,
+) -> Provider<F, NoopToolFactory, nenjo::provider::builder::NoMemory>
+where
+    F: ModelProviderFactory + 'static,
+{
     let model = nenjo::manifest::ModelManifest {
         slug: nenjo::manifest::model_manifest_slug("mock", "mock"),
         name: "mock".into(),
@@ -102,11 +107,73 @@ async fn chat_test_provider()
             models: vec![model],
             ..Default::default()
         })
-        .with_model_factory(TestModelFactory)
+        .with_model_factory(factory)
         .with_tool_factory(NoopToolFactory)
         .build()
         .await
         .unwrap()
+}
+
+async fn chat_test_provider()
+-> Provider<TestModelFactory, NoopToolFactory, nenjo::provider::builder::NoMemory> {
+    chat_provider_with_factory(TestModelFactory).await
+}
+
+/// Returns one tool call on the first request, then fails like a provider
+/// outage — reproducing a turn that stops after a tool result.
+struct FailingAfterToolProvider {
+    calls: AtomicUsize,
+}
+
+impl FailingAfterToolProvider {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl nenjo_harness::ModelProvider for FailingAfterToolProvider {
+    async fn chat(
+        &self,
+        _request: nenjo_models::ChatRequest<'_>,
+        _model: &str,
+        _temperature: f64,
+    ) -> anyhow::Result<nenjo_models::ChatResponse> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call == 0 {
+            Ok(nenjo_models::ChatResponse {
+                text: None,
+                tool_calls: vec![nenjo_models::ToolCall {
+                    id: "call_1".into(),
+                    name: "missing_tool".into(),
+                    arguments: "{}".into(),
+                }],
+                provider_tool_calls: vec![],
+                usage: nenjo_models::TokenUsage::default(),
+                finish_reason: nenjo_models::FinishReason::Stop,
+            })
+        } else {
+            Err(anyhow::anyhow!("provider unavailable"))
+        }
+    }
+}
+
+struct FailingAfterToolModelFactory;
+
+impl ModelProviderFactory for FailingAfterToolModelFactory {
+    fn create(
+        &self,
+        _provider_name: &str,
+    ) -> anyhow::Result<Arc<dyn nenjo_harness::ModelProvider>> {
+        Ok(Arc::new(FailingAfterToolProvider::new()))
+    }
+}
+
+async fn failing_after_tool_provider()
+-> Provider<FailingAfterToolModelFactory, NoopToolFactory, nenjo::provider::builder::NoMemory> {
+    chat_provider_with_factory(FailingAfterToolModelFactory).await
 }
 
 #[tokio::test]
@@ -841,4 +908,53 @@ async fn interrupted_turns_are_indexed_with_interrupted_status() {
     assert_eq!(hits[0].role, "system");
     assert_eq!(hits[0].status, "interrupted");
     assert!(hits[0].excerpt.contains("cancelled"));
+}
+
+#[tokio::test]
+async fn abandoned_turn_after_tool_result_ends_with_turn_interrupted() {
+    let dir = tempdir().unwrap();
+    let stores = FileSessionStores::new(dir.path());
+    let harness = Harness::builder(failing_after_tool_provider().await)
+        .with_session_runtime(FileSessionRuntime::new(stores))
+        .build();
+    let session_id = Uuid::new_v4();
+
+    let handle = harness
+        .chat(
+            nenjo_harness::ChatRequest::new("system", "run a tool").with_session(session_id),
+            Buffered,
+        )
+        .await
+        .expect("chat stream starts");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle.output())
+        .await
+        .expect("turn must not hang after the tool result");
+    assert!(result.is_err(), "provider outage should fail the turn");
+
+    let transcript = harness
+        .sessions()
+        .read_transcript(session_id, TranscriptQuery::default())
+        .await
+        .unwrap();
+    let tool_result_index = transcript
+        .iter()
+        .position(|event| {
+            matches!(
+                event.payload,
+                SessionTranscriptEventPayload::ToolResult { .. }
+            )
+        })
+        .expect("tool result recorded");
+    let after_tool_result = &transcript[tool_result_index + 1..];
+    assert!(
+        after_tool_result.iter().any(|event| matches!(
+            &event.payload,
+            SessionTranscriptEventPayload::TurnInterrupted { reason } if !reason.is_empty()
+        )),
+        "expected a turn_interrupted terminal event after tool_result; transcript: {:?}",
+        transcript
+            .iter()
+            .map(|event| serde_json::to_string(&event.payload).unwrap())
+            .collect::<Vec<_>>()
+    );
 }
