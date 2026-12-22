@@ -708,6 +708,15 @@ where
     let model = &agent.model.model_name;
     let temperature = agent.model.temperature;
     let tools = &agent.runtime.tools;
+    // Every fallible setup path below must emit a terminal turn event; the
+    // event sender is established before any early return.
+    let terminal_events_tx = events_tx.clone();
+    let emit_interrupted = |reason: String| {
+        emit_event(
+            terminal_events_tx.as_ref(),
+            TurnEvent::TurnInterrupted { reason },
+        );
+    };
     if let Some(required_tool) = completion.required_tool()
         && !tools
             .iter()
@@ -716,16 +725,17 @@ where
         let error = TurnLoopError::RequiredCompletionToolUnavailable {
             tool: required_tool,
         };
-        emit_event(
-            events_tx.as_ref(),
-            TurnEvent::TurnInterrupted {
-                reason: error.to_string(),
-            },
-        );
+        emit_interrupted(error.to_string());
         return Err(error.into());
     }
     let cancel = agent.runtime.execution_cancel.clone();
-    let local_tool_specs = agent.execution_local_tool_specs().await?;
+    let local_tool_specs = match agent.execution_local_tool_specs().await {
+        Ok(specs) => specs,
+        Err(error) => {
+            emit_interrupted(error.to_string());
+            return Err(error);
+        }
+    };
     let visible_tool_specs = agent.tool_specs_from_execution_snapshot(&local_tool_specs);
     let visible_tool_specs = visible_tool_specs.as_slice();
     let local_tool_specs = local_tool_specs.as_slice();
@@ -756,7 +766,6 @@ where
     let nested_input_baseline = nested_usage.input_tokens.load(Ordering::Relaxed);
     let nested_output_baseline = nested_usage.output_tokens.load(Ordering::Relaxed);
 
-    let terminal_events_tx = events_tx.clone();
     let run_result = CURRENT_NESTED_TOKEN_USAGE
         .scope(nested_usage.clone(), async {
             CURRENT_HOOK_RUNTIME
@@ -2268,5 +2277,79 @@ mod tests {
         assert_eq!(heartbeats.len(), 2, "heartbeats: {heartbeats:?}");
         assert_eq!(heartbeats[0], ("req-slow".to_string(), 30, 2));
         assert_eq!(heartbeats[1], ("req-slow".to_string(), 60, 2));
+    }
+
+    struct SlowStreamProvider {
+        delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for SlowStreamProvider {
+        async fn chat(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: f64,
+        ) -> anyhow::Result<nenjo_models::ChatResponse> {
+            anyhow::bail!("streaming provider must not use buffered chat")
+        }
+
+        async fn chat_stream(
+            &self,
+            _request: ChatRequest<'_>,
+            _model: &str,
+            _temperature: f64,
+            _events: mpsc::Sender<ProviderStreamEvent>,
+        ) -> anyhow::Result<nenjo_models::ChatResponse> {
+            tokio::time::sleep(self.delay).await;
+            Ok(DeliveryProbe::response())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn streaming_model_call_emits_heartbeat_while_pending() {
+        let provider = SlowStreamProvider {
+            delay: Duration::from_secs(75),
+        };
+        let messages = vec![ConversationMessage::user("hello")];
+        let request = ChatRequest {
+            messages: &messages,
+            tools: None,
+            native_tools: None,
+            prepared_artifacts: None,
+        };
+        let cancel = CancellationToken::new();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+
+        chat_with_provider(
+            &provider,
+            request,
+            "model",
+            0.0,
+            ProviderChatExecution {
+                request_id: "req-stream",
+                events_tx: Some(&events_tx),
+                cancel: &cancel,
+                delivery: ProviderResponseDelivery::Streaming,
+                attempt: 3,
+            },
+        )
+        .await
+        .expect("slow streaming response");
+
+        let mut heartbeats = Vec::new();
+        while let Ok(event) = events_rx.try_recv() {
+            if let TurnEvent::ModelCallInProgress {
+                request_id,
+                elapsed_seconds,
+                attempt,
+            } = event
+            {
+                heartbeats.push((request_id, elapsed_seconds, attempt));
+            }
+        }
+        assert_eq!(heartbeats.len(), 2, "heartbeats: {heartbeats:?}");
+        assert_eq!(heartbeats[0], ("req-stream".to_string(), 30, 3));
+        assert_eq!(heartbeats[1], ("req-stream".to_string(), 60, 3));
     }
 }

@@ -197,13 +197,19 @@ pub fn session_cancelled_events(session_id: Uuid, reason: &str) -> Vec<SessionRu
             },
             transcript_state: TranscriptState::Clean,
         }),
-        SessionRuntimeEvent::Terminal(SessionTerminal {
-            session_id,
-            status: SessionStatus::Cancelled,
-            reason_code: "cancelled".to_string(),
-            reason_summary: reason.to_string(),
-        }),
+        session_cancelled_terminal_event(session_id, reason),
     ]
+}
+
+/// Terminal lifecycle event for a cancelled session whose turn already
+/// persisted its own `TurnInterrupted` transcript entry.
+pub fn session_cancelled_terminal_event(session_id: Uuid, reason: &str) -> SessionRuntimeEvent {
+    SessionRuntimeEvent::Terminal(SessionTerminal {
+        session_id,
+        status: SessionStatus::Cancelled,
+        reason_code: "cancelled".to_string(),
+        reason_summary: reason.to_string(),
+    })
 }
 
 /// Whether a task-session write must finish before execution continues.

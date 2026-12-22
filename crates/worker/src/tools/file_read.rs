@@ -241,11 +241,22 @@ fn render_line_range(
             content.truncate(last_newline + 1);
         }
         let kept_lines = content.matches('\n').count();
-        next_start_line = (kept_lines > 0).then(|| start_line + kept_lines);
         truncation_reason = Some("max_output_bytes");
-        notice = Some(format!(
-            "output truncated at {MAX_OUTPUT_BYTES} bytes; request a narrower line range or use search"
-        ));
+        if kept_lines == 0 {
+            // The first selected line alone exceeds the byte budget. Drop the
+            // partial line and advance past it so callers can still reach the
+            // remaining lines.
+            content.clear();
+            next_start_line = (start_line < total_lines).then(|| start_line + 1);
+            notice = Some(format!(
+                "line {start_line} exceeds the {MAX_OUTPUT_BYTES}-byte output limit and was omitted; use search or request a later start_line"
+            ));
+        } else {
+            next_start_line = Some(start_line + kept_lines);
+            notice = Some(format!(
+                "output truncated at {MAX_OUTPUT_BYTES} bytes; request a narrower line range or use search"
+            ));
+        }
     } else if has_more_lines {
         notice = Some(format!(
             "output bounded; file has {total_lines} lines. Continue with start_line={}",
@@ -389,11 +400,11 @@ mod tests {
     }
 
     #[test]
-    fn byte_bounded_read_does_not_offer_a_repeating_line_cursor() {
+    fn byte_bounded_read_omits_overlong_line_and_does_not_offer_a_repeating_cursor() {
         let contents = "x".repeat(MAX_OUTPUT_BYTES + 1);
         let output = render_line_range(&contents, 1, 1).unwrap();
 
-        assert_eq!(output.content.len(), MAX_OUTPUT_BYTES);
+        assert!(output.content.is_empty());
         assert_eq!(output.truncation_reason, Some("max_output_bytes"));
         assert!(output.truncated);
         assert_eq!(output.next_start_line, None);
@@ -402,9 +413,25 @@ mod tests {
                 .notice
                 .as_deref()
                 .unwrap()
-                .contains("output truncated at 262144 bytes")
+                .contains("exceeds the 262144-byte output limit")
         );
         assert!(output.notice.as_deref().unwrap().contains("use search"));
+    }
+
+    #[test]
+    fn byte_bounded_read_advances_past_omitted_overlong_line() {
+        let contents = format!("{}\nnext\n", "x".repeat(MAX_OUTPUT_BYTES + 1));
+        let output = render_line_range(&contents, 1, 2).unwrap();
+
+        assert!(output.content.is_empty());
+        assert_eq!(output.truncation_reason, Some("max_output_bytes"));
+        assert_eq!(output.next_start_line, Some(2));
+        assert!(output.notice.as_deref().unwrap().contains("line 1 exceeds"));
+
+        let next = render_line_range(&contents, 2, 2).unwrap();
+        assert_eq!(next.content, "next\n");
+        assert!(!next.truncated);
+        assert_eq!(next.next_start_line, None);
     }
 
     #[tokio::test]

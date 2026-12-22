@@ -873,7 +873,9 @@ pub fn transcript_payloads_from_turn_event(
             messages: messages.clone(),
         }],
         nenjo::TurnEvent::Done { output } => vec![SessionTranscriptEventPayload::TurnCompleted {
-            final_output: preview(&output.text),
+            // Persist the full final output so `session_read(full=true)` can
+            // recover it; bounded previews live on the trace event instead.
+            final_output: output.text.clone(),
         }],
         nenjo::TurnEvent::TurnInterrupted { reason } => {
             vec![SessionTranscriptEventPayload::TurnInterrupted {
@@ -1199,18 +1201,21 @@ pub fn trace_events_from_turn_event(
                 ..TraceEventFields::default()
             },
         )],
-        nenjo::TurnEvent::TurnInterrupted { reason } => vec![trace_event(
-            context,
-            TracePhase::Failed,
-            None,
-            Some(false),
-            Some(preview(reason)),
-            serde_json::json!({ "reason": reason }),
-            TraceEventFields {
-                error_preview: Some(reason.clone()),
-                ..TraceEventFields::default()
-            },
-        )],
+        nenjo::TurnEvent::TurnInterrupted { reason } => {
+            let reason_preview = preview(reason);
+            vec![trace_event(
+                context,
+                TracePhase::Failed,
+                None,
+                Some(false),
+                Some(reason_preview.clone()),
+                serde_json::json!({ "reason": reason_preview.clone() }),
+                TraceEventFields {
+                    error_preview: Some(reason_preview),
+                    ..TraceEventFields::default()
+                },
+            )]
+        }
     }
 }
 
@@ -1513,6 +1518,47 @@ mod tests {
     }
 
     #[test]
+    fn turn_interrupted_trace_bounds_reason_preview() {
+        let session_id = Uuid::new_v4();
+        let context = TurnEventContext::new(session_id);
+        let reason = "x".repeat(PREVIEW_CHAR_LIMIT + 123);
+        let events = session_runtime_events_from_turn_event(
+            &context,
+            &nenjo::TurnEvent::<String>::TurnInterrupted {
+                reason: reason.clone(),
+            },
+        );
+
+        let transcript_reason = events
+            .iter()
+            .find_map(|event| match event {
+                SessionRuntimeEvent::Transcript(record) => match &record.payload {
+                    SessionTranscriptEventPayload::TurnInterrupted { reason } => {
+                        Some(reason.clone())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("turn interrupted transcript");
+        assert_eq!(transcript_reason, reason);
+
+        let trace = events
+            .iter()
+            .find_map(|event| match event {
+                SessionRuntimeEvent::Trace(trace) => Some(trace),
+                _ => None,
+            })
+            .expect("turn interrupted trace");
+        let expected_preview = reason.chars().take(PREVIEW_CHAR_LIMIT).collect::<String>();
+        assert_eq!(
+            trace.error_preview.as_deref(),
+            Some(expected_preview.as_str())
+        );
+        assert_eq!(trace.metadata["reason"], expected_preview);
+    }
+
+    #[test]
     fn replay_transcript_history_surfaces_interruption_to_agent() {
         let session_id = Uuid::new_v4();
         let events = vec![SessionTranscriptEvent {
@@ -1723,6 +1769,27 @@ mod tests {
         assert!(matches!(
             &completed[0],
             SessionTranscriptEventPayload::AbilityCompleted { final_output, .. }
+                if final_output == &long_output
+        ));
+    }
+
+    #[test]
+    fn turn_completed_payloads_preserve_full_final_output() {
+        let long_output = "o".repeat(PREVIEW_CHAR_LIMIT + 2500);
+        let completed = transcript_payloads_from_turn_event(&nenjo::TurnEvent::Done {
+            output: nenjo::TurnOutput {
+                task_id: None,
+                text: long_output.clone(),
+                input_tokens: 1,
+                output_tokens: 2,
+                tool_calls: 0,
+                messages: Vec::new(),
+            },
+        });
+
+        assert!(matches!(
+            &completed[0],
+            SessionTranscriptEventPayload::TurnCompleted { final_output }
                 if final_output == &long_output
         ));
     }

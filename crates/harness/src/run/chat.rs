@@ -30,7 +30,7 @@ use crate::request::ChatRequest;
 use crate::session::{
     TurnEventContext, replay_transcript_history, session_runtime_events_from_turn_event,
 };
-use crate::task_session::{session_cancelled_events, session_failed_events};
+use crate::task_session::{session_cancelled_terminal_event, session_failed_events};
 use crate::{Harness, ProviderRuntime};
 
 pub(crate) async fn chat<P, SessionRt, D>(
@@ -709,6 +709,8 @@ where
         let prepared_agent_for_record = agent;
         let lease_renewal = harness.sessions().spawn_lease_renewer(lease.clone());
         let mut cancellation_requested = false;
+        let mut cancellation_reason: Option<&'static str> = None;
+        let mut cancellation_recorded = false;
         let mut saw_terminal_turn_event = false;
 
         loop {
@@ -716,7 +718,18 @@ where
                 event = handle.recv() => {
                     match event {
                         Some(ev) => {
-                            let ev = ev.map_deltas(Into::into);
+                            let mut ev = ev.map_deltas(Into::into);
+                            if cancellation_requested
+                                && matches!(ev, nenjo::TurnEvent::TurnInterrupted { .. })
+                                && let Some(reason) = cancellation_reason
+                            {
+                                // The cancellation helper owns the user-facing
+                                // reason; the turn loop only knows the generic
+                                // "execution cancelled" error.
+                                ev = nenjo::TurnEvent::TurnInterrupted {
+                                    reason: reason.to_string(),
+                                };
+                            }
                             saw_terminal_turn_event = saw_terminal_turn_event
                                 || matches!(
                                     ev,
@@ -754,21 +767,22 @@ where
                 _ = join_cancel.cancelled(), if !cancellation_requested => {
                     warn!(agent = %agent_name, session = %session_id, "Harness chat execution cancelled");
                     handle.cancel();
+                    cancellation_reason = Some("cancelled by user");
                     let is_current_execution = harness
                         .executions()
                         .get(&session_id)
                         .is_some_and(|entry| entry.registry_token == registry_token);
                     if is_current_execution {
-                        let mut events =
-                            session_cancelled_events(session_id, "cancelled by user");
-                        events.push(chat_session_upsert_runtime_event(ChatSessionRecord {
-                            session_id,
-                            project: project.clone(),
-                            agent: prepared_agent_for_record.clone(),
-                            project_slug: project_slug.clone(),
-                            agent_name: agent_name.clone(),
-                            status: SessionStatus::Cancelled,
-                        }));
+                        cancellation_recorded = true;
+                        let events =
+                            vec![chat_session_upsert_runtime_event(ChatSessionRecord {
+                                session_id,
+                                project: project.clone(),
+                                agent: prepared_agent_for_record.clone(),
+                                project_slug: project_slug.clone(),
+                                agent_name: agent_name.clone(),
+                                status: SessionStatus::Cancelled,
+                            })];
                         harness.sessions().record_events(lease.clone(), events);
                     }
                     cancellation_requested = true;
@@ -788,8 +802,41 @@ where
             harness.executions().remove(&session_id);
         }
 
+        let terminal_context = || TurnEventContext {
+            session_id,
+            turn_id: Some(turn_id),
+            agent_id,
+            agent_name: Some(agent_name.clone()),
+            recorded_at: Utc::now(),
+        };
+
         if join_cancel.is_cancelled() {
             lease_renewal.cancel();
+            if cancellation_recorded {
+                let reason = cancellation_reason.unwrap_or("cancelled by user");
+                let mut events = Vec::new();
+                if saw_terminal_turn_event {
+                    // The turn loop's TurnInterrupted already persisted its
+                    // transcript record and trace; only finalize the terminal
+                    // lifecycle status to avoid duplicate terminal events.
+                    events.push(session_cancelled_terminal_event(session_id, reason));
+                } else {
+                    let terminal_event = nenjo::TurnEvent::TurnInterrupted {
+                        reason: reason.to_string(),
+                    };
+                    let _ = events_tx.send(HarnessEvent::Turn {
+                        session_id,
+                        turn_id: Some(turn_id),
+                        event: terminal_event.clone(),
+                    });
+                    events.extend(session_runtime_events_from_turn_event(
+                        &terminal_context(),
+                        &terminal_event,
+                    ));
+                    events.push(session_cancelled_terminal_event(session_id, reason));
+                }
+                harness.sessions().record_events(lease.clone(), events);
+            }
             if let Err(error) = harness.sessions().flush_events(lease.clone()).await {
                 warn!(error = %error, session = %session_id, "Failed to flush cancelled chat session events");
             }
@@ -800,13 +847,6 @@ where
         }
 
         lease_renewal.cancel();
-        let terminal_context = || TurnEventContext {
-            session_id,
-            turn_id: Some(turn_id),
-            agent_id,
-            agent_name: Some(agent_name.clone()),
-            recorded_at: Utc::now(),
-        };
         let output = match handle.output().await {
             Ok(output) => output,
             Err(error) => {
@@ -818,11 +858,17 @@ where
                 .await;
                 let mut events = Vec::new();
                 if !saw_terminal_turn_event {
+                    let terminal_event = nenjo::TurnEvent::TurnInterrupted {
+                        reason: error.to_string(),
+                    };
+                    let _ = events_tx.send(HarnessEvent::Turn {
+                        session_id,
+                        turn_id: Some(turn_id),
+                        event: terminal_event.clone(),
+                    });
                     events.extend(session_runtime_events_from_turn_event(
                         &terminal_context(),
-                        &nenjo::TurnEvent::TurnInterrupted {
-                            reason: error.to_string(),
-                        },
+                        &terminal_event,
                     ));
                 }
                 events.extend(session_failed_events(
@@ -849,12 +895,16 @@ where
             }
         };
         if !saw_terminal_turn_event {
-            let events = session_runtime_events_from_turn_event(
-                &terminal_context(),
-                &nenjo::TurnEvent::Done {
-                    output: output.clone(),
-                },
-            );
+            let terminal_event = nenjo::TurnEvent::Done {
+                output: output.clone(),
+            };
+            let _ = events_tx.send(HarnessEvent::Turn {
+                session_id,
+                turn_id: Some(turn_id),
+                event: terminal_event.clone(),
+            });
+            let events =
+                session_runtime_events_from_turn_event(&terminal_context(), &terminal_event);
             harness.sessions().record_events(lease.clone(), events);
         }
         harness.sessions().record_events(

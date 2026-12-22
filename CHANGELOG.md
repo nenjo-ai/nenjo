@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `session_read(full=true)` returns long assistant messages and final outputs uncapped; the default 4000-char cap now marks truncation with an omitted-character count.
-- `inspect(include_transcript=true)` records `model_call_in_progress` heartbeats every 30s during long model calls, with elapsed time and attempt, so ability/delegation runs are distinguishable from hangs.
+- `inspect(include_transcript=true)` records `model_call_in_progress` heartbeats every 30s during long model calls, with elapsed time and attempt, so ability, delegation, and sub-agent runs are distinguishable from hangs.
 - Turns that cannot complete now emit a `turn_interrupted` event with a reason, and the harness finalizes a stream that closes without a terminal turn event.
 
 ### Changed

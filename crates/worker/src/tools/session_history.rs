@@ -909,7 +909,12 @@ impl Tool for SessionSearchTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nenjo_harness::session::{TurnEventContext, session_runtime_events_from_turn_event};
+    use nenjo_harness::{FileSessionRuntime, FileSessionStores};
     use nenjo_models::ConversationMessage;
+    use nenjo_sessions::{
+        SessionKind, SessionLeaseRequest, SessionOwnerKind, SessionRuntimeEvent, SessionUpsert,
+    };
 
     fn event(payload: SessionTranscriptEventPayload) -> SessionTranscriptEvent {
         SessionTranscriptEvent {
@@ -961,6 +966,90 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .ends_with("... [truncated, 5 chars omitted]")
+        );
+    }
+
+    #[tokio::test]
+    async fn session_read_full_recovers_long_final_output_persisted_from_turn_event() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime =
+            std::sync::Arc::new(FileSessionRuntime::new(FileSessionStores::new(temp.path())));
+        let session_id = uuid::Uuid::new_v4();
+        let grant = runtime
+            .acquire_session_lease(SessionLeaseRequest {
+                session_id,
+                worker_id: "test".to_string(),
+                owner_kind: SessionOwnerKind::Chat,
+                ttl: std::time::Duration::from_secs(30),
+            })
+            .await
+            .unwrap();
+
+        let long_output = "x".repeat(EVENT_TEXT_MAX_CHARS + 750);
+        let context = TurnEventContext::new(session_id);
+        let event = nenjo::TurnEvent::<String>::Done {
+            output: nenjo::TurnOutput {
+                task_id: None,
+                text: long_output.clone(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tool_calls: 0,
+                messages: Vec::new(),
+            },
+        };
+        let mut events = vec![SessionRuntimeEvent::SessionUpsert(SessionUpsert {
+            session_id,
+            kind: SessionKind::Chat,
+            status: SessionStatus::Completed,
+            agent: None,
+            project: None,
+            task_id: None,
+            routine: None,
+            execution_run_id: None,
+            parent_session_id: None,
+            lease: None,
+            memory_namespace: None,
+            refs: Default::default(),
+            metadata: serde_json::Value::Null,
+        })];
+        events.extend(session_runtime_events_from_turn_event(&context, &event));
+        runtime.record_batch(&grant, events).await.unwrap();
+        runtime.release_session_lease(grant).await.unwrap();
+
+        let tool = SessionReadTool { backend: runtime };
+        let bounded_result = tool
+            .execute(serde_json::json!({ "session_id": session_id }))
+            .await
+            .unwrap();
+        let bounded: serde_json::Value =
+            serde_json::from_str(&bounded_result.output.text_content()).unwrap();
+        let bounded_row = bounded["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["payload"]["type"] == "turn_completed")
+            .expect("turn_completed row");
+        let bounded_text = bounded_row["payload"]["final_output"].as_str().unwrap();
+        assert!(
+            bounded_text.ends_with("... [truncated, 750 chars omitted]"),
+            "bounded read: {bounded_text}"
+        );
+
+        let full_result = tool
+            .execute(serde_json::json!({ "session_id": session_id, "full": true }))
+            .await
+            .unwrap();
+        let full: serde_json::Value =
+            serde_json::from_str(&full_result.output.text_content()).unwrap();
+        let full_row = full["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["payload"]["type"] == "turn_completed")
+            .expect("turn_completed row");
+        assert_eq!(
+            full_row["payload"]["final_output"].as_str().unwrap(),
+            long_output
         );
     }
 }

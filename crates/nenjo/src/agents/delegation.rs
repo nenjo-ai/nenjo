@@ -769,7 +769,6 @@ async fn bridge_delegation_transcript(
                     events_tx.clone(),
                 )
                 .await;
-            return;
         }
         TurnEvent::TranscriptMessage { message } => {
             let transcript = match message {
@@ -896,6 +895,60 @@ mod ability_parenting_tests {
             panic!("expected an ability completed event")
         };
         assert_eq!(parent_operation_id.as_deref(), Some("delegation_op"));
+    }
+
+    #[tokio::test]
+    async fn model_call_heartbeat_is_recorded_in_delegation_transcript() {
+        use crate::agents::async_ops::{AsyncOpId, AsyncOpManager, StartAsyncOp};
+        use crate::tools::{AsyncControl, AsyncControls};
+
+        let manager = AsyncOpManager::new();
+        let started = manager
+            .start(
+                StartAsyncOp {
+                    id: AsyncOpId::new("delegation-heartbeat"),
+                    kind: AsyncOpKind::Delegation,
+                    label: "researcher".into(),
+                    parent_operation_id: None,
+                    parent_tool_name: None,
+                    started_summary: "starting delegation".into(),
+                    model_visible: true,
+                    controls: AsyncControls::new(AsyncControl::Inspect),
+                },
+                None,
+            )
+            .await;
+
+        bridge_delegation_transcript(
+            &started.handle,
+            &TurnEvent::ModelCallInProgress {
+                request_id: "req-2".into(),
+                elapsed_seconds: 90,
+                attempt: 1,
+            },
+            None,
+        )
+        .await;
+
+        let inspected = manager
+            .inspect(
+                vec!["delegation-heartbeat".into()],
+                Some(AsyncOpKind::Delegation),
+                true,
+                10,
+            )
+            .await;
+        assert_eq!(inspected.results.len(), 1);
+        let transcript = inspected.results[0]
+            .transcript_delta
+            .as_ref()
+            .expect("included transcript");
+        assert_eq!(transcript.len(), 1);
+        assert_eq!(transcript[0].kind(), "model_call_in_progress");
+        assert_eq!(
+            transcript[0].summary(),
+            "model call in progress (90s elapsed, attempt 1)"
+        );
     }
 
     #[test]

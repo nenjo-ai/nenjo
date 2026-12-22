@@ -176,6 +176,81 @@ async fn failing_after_tool_provider()
     chat_provider_with_factory(FailingAfterToolModelFactory).await
 }
 
+const LONG_FINAL_OUTPUT_CHARS: usize = 5_000;
+
+struct LongOutputProvider;
+
+#[async_trait::async_trait]
+impl nenjo_harness::ModelProvider for LongOutputProvider {
+    async fn chat(
+        &self,
+        _request: nenjo_models::ChatRequest<'_>,
+        _model: &str,
+        _temperature: f64,
+    ) -> anyhow::Result<nenjo_models::ChatResponse> {
+        Ok(nenjo_models::ChatResponse {
+            text: Some("z".repeat(LONG_FINAL_OUTPUT_CHARS)),
+            tool_calls: vec![],
+            provider_tool_calls: vec![],
+            usage: nenjo_models::TokenUsage::default(),
+            finish_reason: nenjo_models::FinishReason::Stop,
+        })
+    }
+}
+
+struct LongOutputModelFactory;
+
+impl ModelProviderFactory for LongOutputModelFactory {
+    fn create(
+        &self,
+        _provider_name: &str,
+    ) -> anyhow::Result<Arc<dyn nenjo_harness::ModelProvider>> {
+        Ok(Arc::new(LongOutputProvider))
+    }
+}
+
+async fn long_output_provider()
+-> Provider<LongOutputModelFactory, NoopToolFactory, nenjo::provider::builder::NoMemory> {
+    chat_provider_with_factory(LongOutputModelFactory).await
+}
+
+struct BlockingProvider;
+
+#[async_trait::async_trait]
+impl nenjo_harness::ModelProvider for BlockingProvider {
+    async fn chat(
+        &self,
+        _request: nenjo_models::ChatRequest<'_>,
+        _model: &str,
+        _temperature: f64,
+    ) -> anyhow::Result<nenjo_models::ChatResponse> {
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        Ok(nenjo_models::ChatResponse {
+            text: Some("never returned".into()),
+            tool_calls: vec![],
+            provider_tool_calls: vec![],
+            usage: nenjo_models::TokenUsage::default(),
+            finish_reason: nenjo_models::FinishReason::Stop,
+        })
+    }
+}
+
+struct BlockingModelFactory;
+
+impl ModelProviderFactory for BlockingModelFactory {
+    fn create(
+        &self,
+        _provider_name: &str,
+    ) -> anyhow::Result<Arc<dyn nenjo_harness::ModelProvider>> {
+        Ok(Arc::new(BlockingProvider))
+    }
+}
+
+async fn blocking_provider()
+-> Provider<BlockingModelFactory, NoopToolFactory, nenjo::provider::builder::NoMemory> {
+    chat_provider_with_factory(BlockingModelFactory).await
+}
+
 #[tokio::test]
 async fn file_session_runtime_persists_sessions_transcripts_and_traces() {
     let dir = tempdir().unwrap();
@@ -946,15 +1021,226 @@ async fn abandoned_turn_after_tool_result_ends_with_turn_interrupted() {
         })
         .expect("tool result recorded");
     let after_tool_result = &transcript[tool_result_index + 1..];
-    assert!(
-        after_tool_result.iter().any(|event| matches!(
-            &event.payload,
-            SessionTranscriptEventPayload::TurnInterrupted { reason } if !reason.is_empty()
-        )),
-        "expected a turn_interrupted terminal event after tool_result; transcript: {:?}",
+    let interrupted: Vec<String> = after_tool_result
+        .iter()
+        .filter_map(|event| match &event.payload {
+            SessionTranscriptEventPayload::TurnInterrupted { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        interrupted.len(),
+        1,
+        "expected exactly one turn_interrupted after tool_result; transcript: {:?}",
         transcript
             .iter()
             .map(|event| serde_json::to_string(&event.payload).unwrap())
             .collect::<Vec<_>>()
     );
+    assert!(
+        interrupted[0].contains("provider unavailable"),
+        "unexpected interruption reason: {}",
+        interrupted[0]
+    );
+    assert!(
+        !transcript.iter().any(|event| matches!(
+            event.payload,
+            SessionTranscriptEventPayload::TurnCompleted { .. }
+        )),
+        "interrupted turn must not also record turn_completed"
+    );
+
+    let trace_path = dir
+        .path()
+        .join("events/traces")
+        .join(format!("{session_id}.jsonl"));
+    let trace_text = std::fs::read_to_string(&trace_path).expect("trace file is flushed");
+    let traces: Vec<TraceEvent> = trace_text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("valid trace event"))
+        .collect();
+    assert!(
+        traces.iter().any(|trace| {
+            trace.phase == TracePhase::Failed
+                && trace.success == Some(false)
+                && trace
+                    .error_preview
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("provider unavailable"))
+        }),
+        "expected a failed trace for the interrupted turn; traces: {traces:?}"
+    );
+}
+
+#[tokio::test]
+async fn turn_completed_persists_full_final_output() {
+    let dir = tempdir().unwrap();
+    let stores = FileSessionStores::new(dir.path());
+    let harness = Harness::builder(long_output_provider().await)
+        .with_session_runtime(FileSessionRuntime::new(stores))
+        .build();
+    let session_id = Uuid::new_v4();
+
+    let output = harness
+        .chat(
+            nenjo_harness::ChatRequest::new("system", "produce a long report")
+                .with_session(session_id),
+            Buffered,
+        )
+        .await
+        .expect("chat starts")
+        .output()
+        .await
+        .expect("turn completes");
+    assert_eq!(output.text.chars().count(), LONG_FINAL_OUTPUT_CHARS);
+
+    let transcript = harness
+        .sessions()
+        .read_transcript(session_id, TranscriptQuery::default())
+        .await
+        .unwrap();
+    let final_output = transcript
+        .iter()
+        .find_map(|event| match &event.payload {
+            SessionTranscriptEventPayload::TurnCompleted { final_output } => {
+                Some(final_output.clone())
+            }
+            _ => None,
+        })
+        .expect("turn_completed recorded");
+    assert_eq!(final_output, "z".repeat(LONG_FINAL_OUTPUT_CHARS));
+}
+
+#[tokio::test]
+async fn cancelled_chat_records_exactly_one_turn_interrupted() {
+    let dir = tempdir().unwrap();
+    let stores = FileSessionStores::new(dir.path());
+    let harness = Harness::builder(blocking_provider().await)
+        .with_session_runtime(FileSessionRuntime::new(stores))
+        .build();
+    let session_id = Uuid::new_v4();
+
+    let handle = harness
+        .chat(
+            nenjo_harness::ChatRequest::new("system", "wait forever").with_session(session_id),
+            Buffered,
+        )
+        .await
+        .expect("chat starts");
+    handle.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle.output())
+        .await
+        .expect("cancellation completes promptly");
+    assert!(matches!(
+        result,
+        Err(nenjo_harness::HarnessError::Cancelled)
+    ));
+
+    let transcript = harness
+        .sessions()
+        .read_transcript(session_id, TranscriptQuery::default())
+        .await
+        .unwrap();
+    let interrupted: Vec<String> = transcript
+        .iter()
+        .filter_map(|event| match &event.payload {
+            SessionTranscriptEventPayload::TurnInterrupted { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        interrupted.len(),
+        1,
+        "cancellation must record exactly one turn_interrupted; transcript: {:?}",
+        transcript
+            .iter()
+            .map(|event| serde_json::to_string(&event.payload).unwrap())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        interrupted[0].contains("cancelled by user"),
+        "unexpected cancellation reason: {}",
+        interrupted[0]
+    );
+    assert!(
+        !transcript.iter().any(|event| matches!(
+            event.payload,
+            SessionTranscriptEventPayload::TurnCompleted { .. }
+        )),
+        "cancelled turn must not record turn_completed"
+    );
+    let record = harness
+        .sessions()
+        .get(session_id)
+        .await
+        .unwrap()
+        .expect("session record");
+    assert_eq!(record.status, SessionStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn cancelled_task_records_exactly_one_turn_interrupted() {
+    let dir = tempdir().unwrap();
+    let stores = FileSessionStores::new(dir.path());
+    let harness = Harness::builder(blocking_provider().await)
+        .with_session_runtime(FileSessionRuntime::new(stores))
+        .build();
+    let execution_run_id = Uuid::new_v4();
+
+    let handle = harness
+        .task_stream(
+            nenjo_harness::TaskRequest::new("Title", "wait forever")
+                .with_agent("system")
+                .with_task_id(Uuid::new_v4())
+                .with_execution_run(execution_run_id),
+        )
+        .await
+        .expect("task starts");
+    handle.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle.output())
+        .await
+        .expect("cancellation completes promptly");
+    assert!(result.is_err(), "cancelled task must fail with Cancelled");
+
+    let transcript = harness
+        .sessions()
+        .read_transcript(execution_run_id, TranscriptQuery::default())
+        .await
+        .unwrap();
+    let interrupted: Vec<String> = transcript
+        .iter()
+        .filter_map(|event| match &event.payload {
+            SessionTranscriptEventPayload::TurnInterrupted { reason } => Some(reason.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        interrupted.len(),
+        1,
+        "cancellation must record exactly one turn_interrupted; transcript: {:?}",
+        transcript
+            .iter()
+            .map(|event| serde_json::to_string(&event.payload).unwrap())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        interrupted[0].contains("cancelled by supervisor"),
+        "unexpected cancellation reason: {}",
+        interrupted[0]
+    );
+    assert!(
+        !transcript.iter().any(|event| matches!(
+            event.payload,
+            SessionTranscriptEventPayload::TurnCompleted { .. }
+        )),
+        "cancelled task must not record turn_completed"
+    );
+    let record = harness
+        .sessions()
+        .get(execution_run_id)
+        .await
+        .unwrap()
+        .expect("session record");
+    assert_eq!(record.status, SessionStatus::Cancelled);
 }

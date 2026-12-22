@@ -158,7 +158,6 @@ pub(super) async fn bridge_ability_transcript(
                     events_tx.clone(),
                 )
                 .await;
-            return;
         }
         TurnEvent::TranscriptMessage { message } => {
             let transcript = match message {
@@ -273,5 +272,70 @@ mod tests {
         };
         assert!(matches!(parent_event(event, "ability"),
             Some(TurnEvent::ModelCapacityWaiting { request_id, limit: 2 }) if request_id == "request"));
+    }
+
+    #[tokio::test]
+    async fn model_call_heartbeat_is_recorded_in_ability_transcript() {
+        use crate::agents::async_ops::{AsyncOpId, AsyncOpKind, AsyncOpManager, StartAsyncOp};
+        use crate::tools::{AsyncControl, AsyncControls};
+
+        let manager = AsyncOpManager::new();
+        let started = manager
+            .start(
+                StartAsyncOp {
+                    id: AsyncOpId::new("ability-heartbeat"),
+                    kind: AsyncOpKind::Ability,
+                    label: "research".into(),
+                    parent_operation_id: None,
+                    parent_tool_name: None,
+                    started_summary: "starting research".into(),
+                    model_visible: true,
+                    controls: AsyncControls::new(AsyncControl::Inspect),
+                },
+                None,
+            )
+            .await;
+
+        bridge_ability_transcript(
+            &started.handle,
+            &TurnEvent::ModelCallInProgress {
+                request_id: "req-1".into(),
+                elapsed_seconds: 60,
+                attempt: 2,
+            },
+            None,
+        )
+        .await;
+
+        let inspected = manager
+            .inspect(
+                vec!["ability-heartbeat".into()],
+                Some(AsyncOpKind::Ability),
+                true,
+                10,
+            )
+            .await;
+        assert_eq!(inspected.results.len(), 1);
+        let transcript = inspected.results[0]
+            .transcript_delta
+            .as_ref()
+            .expect("included transcript");
+        assert_eq!(transcript.len(), 1);
+        assert_eq!(transcript[0].kind(), "model_call_in_progress");
+        assert_eq!(
+            transcript[0].summary(),
+            "model call in progress (60s elapsed, attempt 2)"
+        );
+        match &transcript[0] {
+            AsyncOperationTranscriptEvent::ModelCallInProgress {
+                elapsed_seconds,
+                attempt,
+                ..
+            } => {
+                assert_eq!(*elapsed_seconds, 60);
+                assert_eq!(*attempt, 2);
+            }
+            other => panic!("unexpected transcript event: {other:?}"),
+        }
     }
 }
