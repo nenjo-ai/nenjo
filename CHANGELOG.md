@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.48.0](https://github.com/nenjo-ai/nenjo/compare/v0.47.0...v0.48.0) - 2026-12-22
+
+### Fixed
+
+- *(harness,worker)* harden wait, session_read, search, and failure state ([#152](https://github.com/nenjo-ai/nenjo/pull/152))
+- *(harness,worker)* stabilize turn lifecycle and tool transcript contracts ([#151](https://github.com/nenjo-ai/nenjo/pull/151))
+- routine session failure visibility and scheduling ([#150](https://github.com/nenjo-ai/nenjo/pull/150))
+- *(task-runtime)* anchor schedules to base slots and isolate invalid schedules ([#148](https://github.com/nenjo-ai/nenjo/pull/148))
+
+### Other
+
+- update Cargo.toml dependencies
+- Finalized core feature improvements ([#56](https://github.com/nenjo-ai/nenjo/pull/56))
+
 ### Added
 
 - `session_read` includes `last_seq`, `event_count`, and `after_seq_beyond_last` in its envelope so past-end reads are distinguishable from zero-event sessions.
