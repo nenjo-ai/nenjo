@@ -43,6 +43,13 @@ pub enum AsyncOperationTranscriptEvent {
     OutputChunk {
         summary: String,
     },
+    /// Heartbeat emitted while a model call is outstanding so observers can
+    /// distinguish "still working" from a hang.
+    ModelCallInProgress {
+        summary: String,
+        elapsed_seconds: u64,
+        attempt: u32,
+    },
 }
 
 impl AsyncOperationTranscriptEvent {
@@ -54,6 +61,7 @@ impl AsyncOperationTranscriptEvent {
             Self::ToolResult { .. } => "tool_result",
             Self::Error { .. } => "error",
             Self::OutputChunk { .. } => "output_chunk",
+            Self::ModelCallInProgress { .. } => "model_call_in_progress",
         }
     }
 
@@ -64,7 +72,8 @@ impl AsyncOperationTranscriptEvent {
             | Self::ToolCall { summary, .. }
             | Self::ToolResult { summary, .. }
             | Self::Error { summary }
-            | Self::OutputChunk { summary } => summary,
+            | Self::OutputChunk { summary }
+            | Self::ModelCallInProgress { summary, .. } => summary,
         }
     }
 
@@ -74,7 +83,8 @@ impl AsyncOperationTranscriptEvent {
             Self::Input { .. }
             | Self::AssistantMessage { .. }
             | Self::Error { .. }
-            | Self::OutputChunk { .. } => None,
+            | Self::OutputChunk { .. }
+            | Self::ModelCallInProgress { .. } => None,
         }
     }
 
@@ -85,7 +95,8 @@ impl AsyncOperationTranscriptEvent {
             | Self::AssistantMessage { .. }
             | Self::ToolCall { .. }
             | Self::Error { .. }
-            | Self::OutputChunk { .. } => None,
+            | Self::OutputChunk { .. }
+            | Self::ModelCallInProgress { .. } => None,
         }
     }
 }
@@ -133,6 +144,12 @@ pub enum TurnEvent<Delta = String> {
     ModelRequestCompleted {
         request_id: String,
         parent_call_id: Option<String>,
+    },
+    /// Heartbeat while a model provider request is still outstanding.
+    ModelCallInProgress {
+        request_id: String,
+        elapsed_seconds: u64,
+        attempt: u32,
     },
     /// An ability sub-execution started.
     AbilityStarted {
@@ -270,6 +287,10 @@ pub enum TurnEvent<Delta = String> {
     Resumed,
     /// Execution finished.
     Done { output: TurnOutput },
+    /// Execution could not reach a normal completion (provider error, max
+    /// turns, cancellation, or a dangling tool result). Every turn ends with
+    /// either `Done` or `TurnInterrupted`.
+    TurnInterrupted { reason: String },
 }
 
 impl<Delta> TurnEvent<Delta> {
@@ -537,6 +558,16 @@ impl<Delta> TurnEvent<Delta> {
             Self::Paused => TurnEvent::Paused,
             Self::Resumed => TurnEvent::Resumed,
             Self::Done { output } => TurnEvent::Done { output },
+            Self::TurnInterrupted { reason } => TurnEvent::TurnInterrupted { reason },
+            Self::ModelCallInProgress {
+                request_id,
+                elapsed_seconds,
+                attempt,
+            } => TurnEvent::ModelCallInProgress {
+                request_id,
+                elapsed_seconds,
+                attempt,
+            },
         })
     }
 

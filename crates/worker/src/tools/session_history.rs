@@ -22,6 +22,9 @@ const LIST_DEFAULT_LIMIT: usize = 20;
 const LIST_MAX_LIMIT: usize = 50;
 const READ_MAX_LIMIT: usize = 50;
 const EVENT_PREVIEW_MAX_CHARS: usize = 500;
+/// Default cap for long text bodies (assistant text, final outputs). The
+/// `session_read(full=true)` path returns them uncapped.
+const EVENT_TEXT_MAX_CHARS: usize = 4_000;
 const SEARCH_MAX_LIMIT: usize = 50;
 
 /// Shared read access to the session runtime behind the history tools.
@@ -73,6 +76,24 @@ fn session_label(record: &SessionRecord) -> String {
 
 fn bounded(text: &str, max_chars: usize) -> String {
     SessionSummary::bounded(text, max_chars)
+}
+
+/// Bound a long text body and mark truncation explicitly so a reader can tell
+/// a complete message from a truncated one. `full` returns the text verbatim.
+fn bounded_text(text: &str, max_chars: usize, full: bool) -> String {
+    if full {
+        return text.to_string();
+    }
+    let total_chars = text.chars().count();
+    if total_chars <= max_chars {
+        return text.to_string();
+    }
+    let mut output: String = text.chars().take(max_chars).collect();
+    output.push_str(&format!(
+        "... [truncated, {} chars omitted]",
+        total_chars - max_chars
+    ));
+    output
 }
 
 fn session_summary_row(record: &SessionRecord) -> serde_json::Value {
@@ -328,7 +349,7 @@ fn listed_sessions<'a>(
     (page, next_cursor)
 }
 
-fn transcript_event_row(event: &SessionTranscriptEvent) -> serde_json::Value {
+fn transcript_event_row(event: &SessionTranscriptEvent, full: bool) -> serde_json::Value {
     let payload = match &event.payload {
         SessionTranscriptEventPayload::SessionStarted { title } => json!({
             "type": "session_started",
@@ -359,7 +380,8 @@ fn transcript_event_row(event: &SessionTranscriptEvent) -> serde_json::Value {
                 let mut row = json!({
                     "type": "conversation_message",
                     "role": role,
-                    "text": text.map(|text| bounded(text, EVENT_PREVIEW_MAX_CHARS)),
+                    "text": text
+                        .map(|text| bounded_text(text, EVENT_TEXT_MAX_CHARS, full)),
                 });
                 if let nenjo_models::ConversationMessage::AssistantToolCalls {
                     tool_calls, ..
@@ -421,7 +443,7 @@ fn transcript_event_row(event: &SessionTranscriptEvent) -> serde_json::Value {
             "type": "ability_completed",
             "ability_name": ability_name,
             "success": success,
-            "final_output": bounded(final_output, EVENT_PREVIEW_MAX_CHARS),
+            "final_output": bounded_text(final_output, EVENT_TEXT_MAX_CHARS, full),
         }),
         SessionTranscriptEventPayload::DelegationStarted {
             target_agent_name,
@@ -441,11 +463,11 @@ fn transcript_event_row(event: &SessionTranscriptEvent) -> serde_json::Value {
             "type": "delegation_completed",
             "target_agent_name": target_agent_name,
             "success": success,
-            "final_output": bounded(final_output, EVENT_PREVIEW_MAX_CHARS),
+            "final_output": bounded_text(final_output, EVENT_TEXT_MAX_CHARS, full),
         }),
         SessionTranscriptEventPayload::TurnCompleted { final_output } => json!({
             "type": "turn_completed",
-            "final_output": bounded(final_output, EVENT_PREVIEW_MAX_CHARS),
+            "final_output": bounded_text(final_output, EVENT_TEXT_MAX_CHARS, full),
         }),
         SessionTranscriptEventPayload::HistoryCompacted {
             level,
@@ -614,7 +636,7 @@ impl Tool for SessionReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read a session's transcript in bounded pages, ordered by sequence number. Returns events with role/text or tool previews plus next_seq for continuation. Combine with session_list to find sessions."
+        "Read a session's transcript in bounded pages, ordered by sequence number. Returns events with role/text or tool previews plus next_seq for continuation. Long text bodies (assistant messages, ability/delegation/turn final outputs) are capped at 4000 chars and marked with '... [truncated, N chars omitted]'; pass full=true to return them uncapped. Combine with session_list to find sessions."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -632,6 +654,10 @@ impl Tool for SessionReadTool {
                 "limit": {
                     "type": "integer",
                     "description": format!("Maximum events to return (default {READ_MAX_LIMIT}, max {READ_MAX_LIMIT}).")
+                },
+                "full": {
+                    "type": "boolean",
+                    "description": "Return long message and final_output text uncapped instead of truncating it at 4000 chars with an explicit marker."
                 }
             },
             "required": ["session_id"],
@@ -653,6 +679,10 @@ impl Tool for SessionReadTool {
         };
         let after_seq = args.get("after_seq").and_then(serde_json::Value::as_u64);
         let limit = parse_limit(&args, READ_MAX_LIMIT, READ_MAX_LIMIT);
+        let full = args
+            .get("full")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
 
         let record = self.backend.get_session(session_id).await?;
         let Some(record) = record else {
@@ -670,7 +700,10 @@ impl Tool for SessionReadTool {
                 },
             )
             .await?;
-        let rows: Vec<serde_json::Value> = events.iter().map(transcript_event_row).collect();
+        let rows: Vec<serde_json::Value> = events
+            .iter()
+            .map(|event| transcript_event_row(event, full))
+            .collect();
         let next_seq = events.last().map(|event| event.seq);
         let output = json!({
             "session_id": session_id,
@@ -870,5 +903,153 @@ impl Tool for SessionSearchTool {
             "matches": rows,
         });
         Ok(ToolResult::success(output.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nenjo_harness::session::{TurnEventContext, session_runtime_events_from_turn_event};
+    use nenjo_harness::{FileSessionRuntime, FileSessionStores};
+    use nenjo_models::ConversationMessage;
+    use nenjo_sessions::{
+        SessionKind, SessionLeaseRequest, SessionOwnerKind, SessionRuntimeEvent, SessionUpsert,
+    };
+
+    fn event(payload: SessionTranscriptEventPayload) -> SessionTranscriptEvent {
+        SessionTranscriptEvent {
+            session_id: uuid::Uuid::new_v4(),
+            seq: 1,
+            recorded_at: chrono::Utc::now(),
+            turn_id: None,
+            payload,
+        }
+    }
+
+    fn payload_of_row(row: &serde_json::Value) -> &serde_json::Value {
+        &row["payload"]
+    }
+
+    #[test]
+    fn long_turn_output_is_marked_with_omitted_count_and_full_bypasses_the_cap() {
+        let text = "a".repeat(EVENT_TEXT_MAX_CHARS + 250);
+        let event = event(SessionTranscriptEventPayload::TurnCompleted {
+            final_output: text.clone(),
+        });
+
+        let truncated = transcript_event_row(&event, false);
+        let rendered = payload_of_row(&truncated)["final_output"].as_str().unwrap();
+        assert!(rendered.starts_with(&"a".repeat(EVENT_TEXT_MAX_CHARS)[..]));
+        assert!(rendered.ends_with("... [truncated, 250 chars omitted]"));
+
+        let full = transcript_event_row(&event, true);
+        assert_eq!(payload_of_row(&full)["final_output"], text);
+    }
+
+    #[test]
+    fn conversation_text_over_legacy_500_cap_is_retained_and_marked_only_past_limit() {
+        // Previously every assistant message was cut at 500 chars with no marker.
+        let medium = "b".repeat(501);
+        let medium_event = event(SessionTranscriptEventPayload::ConversationMessage {
+            message: ConversationMessage::assistant(medium.clone()),
+        });
+        let row = transcript_event_row(&medium_event, false);
+        assert_eq!(payload_of_row(&row)["text"], medium);
+
+        let long = "c".repeat(EVENT_TEXT_MAX_CHARS + 5);
+        let long_event = event(SessionTranscriptEventPayload::ConversationMessage {
+            message: ConversationMessage::assistant(long),
+        });
+        let row = transcript_event_row(&long_event, false);
+        assert!(
+            payload_of_row(&row)["text"]
+                .as_str()
+                .unwrap()
+                .ends_with("... [truncated, 5 chars omitted]")
+        );
+    }
+
+    #[tokio::test]
+    async fn session_read_full_recovers_long_final_output_persisted_from_turn_event() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime =
+            std::sync::Arc::new(FileSessionRuntime::new(FileSessionStores::new(temp.path())));
+        let session_id = uuid::Uuid::new_v4();
+        let grant = runtime
+            .acquire_session_lease(SessionLeaseRequest {
+                session_id,
+                worker_id: "test".to_string(),
+                owner_kind: SessionOwnerKind::Chat,
+                ttl: std::time::Duration::from_secs(30),
+            })
+            .await
+            .unwrap();
+
+        let long_output = "x".repeat(EVENT_TEXT_MAX_CHARS + 750);
+        let context = TurnEventContext::new(session_id);
+        let event = nenjo::TurnEvent::<String>::Done {
+            output: nenjo::TurnOutput {
+                task_id: None,
+                text: long_output.clone(),
+                input_tokens: 0,
+                output_tokens: 0,
+                tool_calls: 0,
+                messages: Vec::new(),
+            },
+        };
+        let mut events = vec![SessionRuntimeEvent::SessionUpsert(SessionUpsert {
+            session_id,
+            kind: SessionKind::Chat,
+            status: SessionStatus::Completed,
+            agent: None,
+            project: None,
+            task_id: None,
+            routine: None,
+            execution_run_id: None,
+            parent_session_id: None,
+            lease: None,
+            memory_namespace: None,
+            refs: Default::default(),
+            metadata: serde_json::Value::Null,
+        })];
+        events.extend(session_runtime_events_from_turn_event(&context, &event));
+        runtime.record_batch(&grant, events).await.unwrap();
+        runtime.release_session_lease(grant).await.unwrap();
+
+        let tool = SessionReadTool { backend: runtime };
+        let bounded_result = tool
+            .execute(serde_json::json!({ "session_id": session_id }))
+            .await
+            .unwrap();
+        let bounded: serde_json::Value =
+            serde_json::from_str(&bounded_result.output.text_content()).unwrap();
+        let bounded_row = bounded["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["payload"]["type"] == "turn_completed")
+            .expect("turn_completed row");
+        let bounded_text = bounded_row["payload"]["final_output"].as_str().unwrap();
+        assert!(
+            bounded_text.ends_with("... [truncated, 750 chars omitted]"),
+            "bounded read: {bounded_text}"
+        );
+
+        let full_result = tool
+            .execute(serde_json::json!({ "session_id": session_id, "full": true }))
+            .await
+            .unwrap();
+        let full: serde_json::Value =
+            serde_json::from_str(&full_result.output.text_content()).unwrap();
+        let full_row = full["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["payload"]["type"] == "turn_completed")
+            .expect("turn_completed row");
+        assert_eq!(
+            full_row["payload"]["final_output"].as_str().unwrap(),
+            long_output
+        );
     }
 }

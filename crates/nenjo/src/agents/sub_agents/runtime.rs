@@ -593,6 +593,21 @@ async fn bridge_transcript<P: ProviderRuntime>(child: &ChildRuntimeHandle<P>, ev
                 })
                 .await;
         }
+        TurnEvent::ModelCallInProgress {
+            elapsed_seconds,
+            attempt,
+            ..
+        } => {
+            child
+                .transcript(SubAgentTranscriptEvent::ModelCallInProgress {
+                    summary: format!(
+                        "model call in progress ({elapsed_seconds}s elapsed, attempt {attempt})"
+                    ),
+                    elapsed_seconds,
+                    attempt,
+                })
+                .await;
+        }
         TurnEvent::TranscriptMessage { message } => {
             let event = match message {
                 nenjo_models::ConversationMessage::Chat(chat) => {
@@ -636,7 +651,8 @@ async fn bridge_transcript<P: ProviderRuntime>(child: &ChildRuntimeHandle<P>, ev
         | TurnEvent::ContextUsage { .. }
         | TurnEvent::Paused
         | TurnEvent::Resumed
-        | TurnEvent::Done { .. } => {}
+        | TurnEvent::Done { .. }
+        | TurnEvent::TurnInterrupted { .. } => {}
     }
 }
 

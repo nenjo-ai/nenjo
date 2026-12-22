@@ -21,7 +21,9 @@ use crate::request::TaskRequest;
 use crate::session::{
     TurnEventContext, session_runtime_events_from_turn_event, task_session_upsert_event,
 };
-use crate::task_session::{session_cancelled_events, session_failed_events};
+use crate::task_session::{
+    session_cancelled_events, session_cancelled_terminal_event, session_failed_events,
+};
 use crate::{Harness, ProviderRuntime};
 
 pub(crate) async fn task_stream<P, SessionRt>(
@@ -462,17 +464,37 @@ where
         } = prepared;
         let lease_renewal = harness.sessions().spawn_lease_renewer(lease.clone());
         let mut cancellation_requested = false;
+        let mut cancellation_reason: Option<&'static str> = None;
+        let mut saw_terminal_turn_event = false;
 
         loop {
             tokio::select! {
                 event = handle.recv() => {
                     match event {
                         Some(ev) => {
+                            let mut ev = ev;
+                            if cancellation_requested
+                                && matches!(ev, nenjo::TurnEvent::TurnInterrupted { .. })
+                                && let Some(reason) = cancellation_reason
+                            {
+                                // The cancellation path owns the user-facing
+                                // reason; the turn loop only knows the generic
+                                // "execution cancelled" error.
+                                ev = nenjo::TurnEvent::TurnInterrupted {
+                                    reason: reason.to_string(),
+                                };
+                            }
                             debug!(
                                 event = %summarize_turn_event(&ev),
                                 agent = %agent_name,
                                 "Harness task received turn event"
                             );
+                            saw_terminal_turn_event = saw_terminal_turn_event
+                                || matches!(
+                                    ev,
+                                    nenjo::TurnEvent::Done { .. }
+                                        | nenjo::TurnEvent::TurnInterrupted { .. }
+                                );
                             let session_event_context = TurnEventContext {
                                 session_id: execution_run_id,
                                 turn_id: Some(execution_run_id),
@@ -497,10 +519,7 @@ where
                 _ = join_cancel.cancelled(), if !cancellation_requested => {
                     warn!(agent = %agent_name, task_id = %task_id, "Harness task execution cancelled");
                     handle.cancel();
-                    harness.sessions().record_events(
-                        lease.clone(),
-                        session_cancelled_events(execution_run_id, "cancelled by supervisor"),
-                    );
+                    cancellation_reason = Some("cancelled by supervisor");
                     cancellation_requested = true;
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_secs(5)), if cancellation_requested => {
@@ -518,8 +537,39 @@ where
             harness.executions().remove(&task_id);
         }
 
+        let terminal_context = || TurnEventContext {
+            session_id: execution_run_id,
+            turn_id: Some(execution_run_id),
+            agent_id,
+            agent_name: Some(agent_name.clone()),
+            recorded_at: Utc::now(),
+        };
+
         if join_cancel.is_cancelled() {
             lease_renewal.cancel();
+            let reason = cancellation_reason.unwrap_or("cancelled by supervisor");
+            let mut events = Vec::new();
+            if saw_terminal_turn_event {
+                // The turn loop's TurnInterrupted already persisted its
+                // transcript record and trace; only finalize the terminal
+                // lifecycle status to avoid duplicate terminal events.
+                events.push(session_cancelled_terminal_event(execution_run_id, reason));
+            } else {
+                let terminal_event = nenjo::TurnEvent::TurnInterrupted {
+                    reason: reason.to_string(),
+                };
+                let _ = events_tx.send(HarnessEvent::Turn {
+                    session_id: execution_run_id,
+                    turn_id: Some(execution_run_id),
+                    event: terminal_event.clone(),
+                });
+                events.extend(session_runtime_events_from_turn_event(
+                    &terminal_context(),
+                    &terminal_event,
+                ));
+                events.push(session_cancelled_terminal_event(execution_run_id, reason));
+            }
+            harness.sessions().record_events(lease.clone(), events);
             if let Err(error) = harness.sessions().flush_events(lease.clone()).await {
                 warn!(error = %error, task_id = %task_id, "Failed to flush cancelled task session events");
             }
@@ -533,19 +583,32 @@ where
         let output = match handle.output().await {
             Ok(output) => output,
             Err(error) => {
-                harness.sessions().record_events(
-                    lease.clone(),
-                    session_failed_events(
+                let mut events = Vec::new();
+                if !saw_terminal_turn_event {
+                    let terminal_event = nenjo::TurnEvent::TurnInterrupted {
+                        reason: error.to_string(),
+                    };
+                    let _ = events_tx.send(HarnessEvent::Turn {
+                        session_id: execution_run_id,
+                        turn_id: Some(execution_run_id),
+                        event: terminal_event.clone(),
+                    });
+                    events.extend(session_runtime_events_from_turn_event(
+                        &terminal_context(),
+                        &terminal_event,
+                    ));
+                }
+                events.extend(session_failed_events(
+                    execution_run_id,
+                    crate::task_session::failure_code(
+                        &harness.sessions(),
                         execution_run_id,
-                        crate::task_session::failure_code(
-                            &harness.sessions(),
-                            execution_run_id,
-                            &error.to_string(),
-                        )
-                        .await,
                         &error.to_string(),
-                    ),
-                );
+                    )
+                    .await,
+                    &error.to_string(),
+                ));
+                harness.sessions().record_events(lease.clone(), events);
                 if let Err(flush_error) = harness.sessions().flush_events(lease.clone()).await {
                     warn!(error = %flush_error, task_id = %task_id, "Failed to flush failed task session events");
                 }
@@ -555,6 +618,19 @@ where
                 return Err(error.into());
             }
         };
+        if !saw_terminal_turn_event {
+            let terminal_event = nenjo::TurnEvent::Done {
+                output: output.clone(),
+            };
+            let _ = events_tx.send(HarnessEvent::Turn {
+                session_id: execution_run_id,
+                turn_id: Some(execution_run_id),
+                event: terminal_event.clone(),
+            });
+            let events =
+                session_runtime_events_from_turn_event(&terminal_context(), &terminal_event);
+            harness.sessions().record_events(lease.clone(), events);
+        }
         harness.sessions().record_events(
             lease.clone(),
             vec![SessionRuntimeEvent::Transition(SessionTransition {

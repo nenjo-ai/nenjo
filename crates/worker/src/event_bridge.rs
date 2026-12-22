@@ -441,6 +441,18 @@ pub fn turn_event_to_stream_events(
             source: context_usage_source_name(source),
         }],
         nenjo::TurnEvent::TranscriptMessage { .. } => Vec::new(),
+        nenjo::TurnEvent::ModelCallInProgress {
+            request_id,
+            elapsed_seconds,
+            attempt,
+        } => vec![StreamEvent::ProgressUpdate {
+            run_id: run_id.to_string(),
+            status: "model_call_in_progress".to_string(),
+            message: format!(
+                "Model call in progress for request {request_id}: {elapsed_seconds}s elapsed, attempt {attempt}."
+            ),
+        }],
+        nenjo::TurnEvent::TurnInterrupted { .. } => Vec::new(),
         nenjo::TurnEvent::Paused => vec![StreamEvent::Paused],
         nenjo::TurnEvent::Resumed => vec![StreamEvent::Resumed],
         nenjo::TurnEvent::Done { output } => vec![
@@ -693,6 +705,16 @@ pub fn summarize_turn_event(event: &nenjo::TurnEvent) -> String {
             output.tool_calls,
             output.messages.len()
         ),
+        nenjo::TurnEvent::ModelCallInProgress {
+            request_id,
+            elapsed_seconds,
+            attempt,
+        } => format!(
+            "model_call_in_progress(request={request_id}, elapsed_seconds={elapsed_seconds}, attempt={attempt})"
+        ),
+        nenjo::TurnEvent::TurnInterrupted { reason } => {
+            format!("turn_interrupted(reason_len={})", reason.len())
+        }
     }
 }
 
@@ -1344,6 +1366,7 @@ pub fn turn_event_to_workflow_step_response(
         | nenjo::TurnEvent::ModelCapacityWaiting { .. }
         | nenjo::TurnEvent::ModelCapacityAcquired { .. }
         | nenjo::TurnEvent::ProviderRetryScheduled { .. }
+        | nenjo::TurnEvent::ModelCallInProgress { .. }
         | nenjo::TurnEvent::ModelRequestCompleted { .. } => None,
         nenjo::TurnEvent::Done { output } if context.emit_done => {
             Some(execution_workflow_step_response(
@@ -1362,6 +1385,7 @@ pub fn turn_event_to_workflow_step_response(
             ))
         }
         nenjo::TurnEvent::Done { .. } => None,
+        nenjo::TurnEvent::TurnInterrupted { .. } => None,
         nenjo::TurnEvent::SubAgentTranscript { .. } => None,
         nenjo::TurnEvent::AsyncOperationTranscript { .. } => None,
         nenjo::TurnEvent::TranscriptMessage { .. } => None,

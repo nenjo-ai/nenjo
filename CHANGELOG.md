@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `session_read(full=true)` returns long assistant messages and final outputs uncapped; the default 4000-char cap now marks truncation with an omitted-character count.
+- `inspect(include_transcript=true)` records `model_call_in_progress` heartbeats every 30s during long model calls, with elapsed time and attempt, so ability, delegation, and sub-agent runs are distinguishable from hangs.
+- Turns that cannot complete now emit a `turn_interrupted` event with a reason, and the harness finalizes a stream that closes without a terminal turn event.
+
 ### Changed
 
+- The `read` tool returns a typed `{content, truncated, next_start_line, total_lines, truncation_reason, notice}` envelope; truncation notices are no longer spliced into file content and the returned shape is identical for bounded and full reads.
 - Failed task executions carry a structured terminal reason, missed schedule occurrences are recorded as explicit execution history rows, and task records retain `last_error_summary`.
 - Routine lanes that never start because worker capacity admission fails are skipped instead of failing the whole routine; step sessions record the queue wait duration and capacity.
 - Routine-triggered sessions use a `routine:<slug>` attribution, and legacy null-agent task sessions are backfilled on recovery.
