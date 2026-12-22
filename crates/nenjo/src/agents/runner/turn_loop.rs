@@ -149,15 +149,19 @@ fn emit_model_call_heartbeat(
     );
 }
 
+struct ProviderStreamExecution<'a> {
+    request_id: &'a str,
+    events_tx: Option<&'a mpsc::UnboundedSender<TurnEvent>>,
+    cancel: &'a CancellationToken,
+    attempt: u32,
+}
+
 async fn chat_with_provider_stream<P>(
     provider: &P,
     request: ChatRequest<'_>,
     model: &str,
     temperature: f64,
-    request_id: &str,
-    events_tx: Option<&mpsc::UnboundedSender<TurnEvent>>,
-    cancel: &CancellationToken,
-    attempt: u32,
+    execution: ProviderStreamExecution<'_>,
 ) -> anyhow::Result<(
     nenjo_models::ChatResponse,
     HashSet<String>,
@@ -167,6 +171,12 @@ async fn chat_with_provider_stream<P>(
 where
     P: ModelProvider + ?Sized,
 {
+    let ProviderStreamExecution {
+        request_id,
+        events_tx,
+        cancel,
+        attempt,
+    } = execution;
     request.ensure_artifacts_prepared()?;
     let (stream_tx, mut stream_rx) = mpsc::channel(64);
     let response = provider.chat_stream(request, model, temperature, stream_tx);
@@ -451,10 +461,12 @@ where
                     request,
                     model,
                     temperature,
-                    execution.request_id,
-                    execution.events_tx,
-                    execution.cancel,
-                    execution.attempt,
+                    ProviderStreamExecution {
+                        request_id: execution.request_id,
+                        events_tx: execution.events_tx,
+                        cancel: execution.cancel,
+                        attempt: execution.attempt,
+                    },
                 )
                 .await
             }

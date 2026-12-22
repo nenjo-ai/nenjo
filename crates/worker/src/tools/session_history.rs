@@ -926,7 +926,7 @@ mod tests {
         }
     }
 
-    fn payload_of_row<'a>(row: &'a serde_json::Value) -> &'a serde_json::Value {
+    fn payload_of_row(row: &serde_json::Value) -> &serde_json::Value {
         &row["payload"]
     }
 
