@@ -157,6 +157,10 @@ impl FileSessionRuntime {
         } else {
             None
         };
+        if upsert.status == SessionStatus::Completed {
+            record.summary.last_error_code = None;
+            record.summary.last_error_summary = None;
+        }
         record.refs.transcript_ref = upsert
             .refs
             .transcript_ref
@@ -271,6 +275,10 @@ impl FileSessionRuntime {
         } else {
             None
         };
+        if status == SessionStatus::Completed {
+            record.summary.last_error_code = None;
+            record.summary.last_error_summary = None;
+        }
         self.records.put(&record)?;
         Ok(true)
     }
@@ -626,14 +634,19 @@ impl FileSessionRuntime {
         };
         let now = Utc::now();
         record.status = terminal.status;
-        record.summary.last_error_code = Some(SessionSummary::bounded(
-            &terminal.reason_code,
-            SessionSummary::ERROR_SUMMARY_MAX_CHARS,
-        ));
-        record.summary.last_error_summary = Some(SessionSummary::bounded(
-            &terminal.reason_summary,
-            SessionSummary::ERROR_SUMMARY_MAX_CHARS,
-        ));
+        if terminal.status == SessionStatus::Completed {
+            record.summary.last_error_code = None;
+            record.summary.last_error_summary = None;
+        } else {
+            record.summary.last_error_code = Some(SessionSummary::bounded(
+                &terminal.reason_code,
+                SessionSummary::ERROR_SUMMARY_MAX_CHARS,
+            ));
+            record.summary.last_error_summary = Some(SessionSummary::bounded(
+                &terminal.reason_summary,
+                SessionSummary::ERROR_SUMMARY_MAX_CHARS,
+            ));
+        }
         record.version += 1;
         record.updated_at = now;
         record.completed_at = if Self::is_terminal_status(terminal.status) {
@@ -1372,6 +1385,100 @@ mod tests {
             SessionTranscriptEventPayload::SessionFailed { code, .. }
                 if code == "model_provider_error"
         )));
+        runtime.release_session_lease(grant).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn completed_session_clears_stale_error_summary() {
+        let dir = tempdir().unwrap();
+        let stores = FileSessionStores::new(dir.path());
+        let runtime = FileSessionRuntime::with_host(stores, "test");
+        let session_id = Uuid::new_v4();
+        let grant = runtime
+            .acquire_session_lease(lease_request(session_id, "test"))
+            .await
+            .unwrap();
+        runtime
+            .record_batch(
+                &grant,
+                vec![SessionRuntimeEvent::SessionUpsert(SessionUpsert {
+                    session_id,
+                    kind: SessionKind::Chat,
+                    status: SessionStatus::Active,
+                    agent: None,
+                    project: None,
+                    task_id: None,
+                    routine: None,
+                    execution_run_id: None,
+                    parent_session_id: None,
+                    lease: None,
+                    memory_namespace: None,
+                    refs: SessionRefs::default(),
+                    metadata: serde_json::Value::Null,
+                })],
+            )
+            .await
+            .unwrap();
+        runtime
+            .record_batch(
+                &grant,
+                crate::task_session::session_failed_events(
+                    session_id,
+                    nenjo_events::TaskTerminalReason::QueueTimeout,
+                    "root executions: queue deadline exceeded after 300 seconds",
+                ),
+            )
+            .await
+            .unwrap();
+        let record = runtime.get_session(session_id).await.unwrap().unwrap();
+        assert_eq!(record.status, SessionStatus::Failed);
+        assert!(record.summary.last_error_summary.is_some());
+
+        runtime
+            .record_batch(
+                &grant,
+                vec![SessionRuntimeEvent::Transition(SessionTransition {
+                    session_id,
+                    worker_id: "harness".to_string(),
+                    phase: None,
+                    status: SessionStatus::Completed,
+                })],
+            )
+            .await
+            .unwrap();
+        let record = runtime.get_session(session_id).await.unwrap().unwrap();
+        assert_eq!(record.status, SessionStatus::Completed);
+        assert!(record.summary.last_error_code.is_none());
+        assert!(record.summary.last_error_summary.is_none());
+
+        runtime
+            .record_batch(
+                &grant,
+                crate::task_session::session_failed_events(
+                    session_id,
+                    nenjo_events::TaskTerminalReason::ModelProviderError,
+                    "provider returned 500",
+                ),
+            )
+            .await
+            .unwrap();
+        runtime
+            .record_batch(
+                &grant,
+                vec![SessionRuntimeEvent::Terminal(
+                    nenjo_sessions::SessionTerminal {
+                        session_id,
+                        status: SessionStatus::Completed,
+                        reason_code: "completed".to_string(),
+                        reason_summary: "ok".to_string(),
+                    },
+                )],
+            )
+            .await
+            .unwrap();
+        let record = runtime.get_session(session_id).await.unwrap().unwrap();
+        assert_eq!(record.status, SessionStatus::Completed);
+        assert!(record.summary.last_error_summary.is_none());
         runtime.release_session_lease(grant).await.unwrap();
     }
 

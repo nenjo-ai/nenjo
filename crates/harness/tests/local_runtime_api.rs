@@ -65,6 +65,16 @@ async fn chat_provider_with_factory<F>(
 where
     F: ModelProviderFactory + 'static,
 {
+    chat_provider_with_factory_and_admission(factory, None).await
+}
+
+async fn chat_provider_with_factory_and_admission<F>(
+    factory: F,
+    root_admission: Option<nenjo::concurrency::AdmissionPool>,
+) -> Provider<F, NoopToolFactory, nenjo::provider::builder::NoMemory>
+where
+    F: ModelProviderFactory + 'static,
+{
     let model = nenjo::manifest::ModelManifest {
         slug: nenjo::manifest::model_manifest_slug("mock", "mock"),
         name: "mock".into(),
@@ -101,17 +111,25 @@ where
         source_type: None,
         metadata: serde_json::json!({}),
     };
-    Provider::builder()
+    let builder = Provider::builder()
         .with_manifest(Manifest {
             agents: vec![agent],
             models: vec![model],
             ..Default::default()
         })
         .with_model_factory(factory)
-        .with_tool_factory(NoopToolFactory)
-        .build()
-        .await
-        .unwrap()
+        .with_tool_factory(NoopToolFactory);
+    let builder = match root_admission {
+        Some(pool) => builder.with_root_admission(pool),
+        None => builder,
+    };
+    builder.build().await.unwrap()
+}
+
+async fn chat_provider_with_root_admission(
+    root_admission: nenjo::concurrency::AdmissionPool,
+) -> Provider<TestModelFactory, NoopToolFactory, nenjo::provider::builder::NoMemory> {
+    chat_provider_with_factory_and_admission(TestModelFactory, Some(root_admission)).await
 }
 
 async fn chat_test_provider()
@@ -402,6 +420,83 @@ async fn file_session_runtime_allows_sequential_chat_turns_in_same_session() {
     .expect("second chat turn should not hang")
     .expect("second chat turn succeeds");
     assert_eq!(second.text, "ok");
+}
+
+#[tokio::test]
+async fn queue_timeout_chat_failure_is_retryable_not_terminal_session_failed() {
+    let dir = tempdir().unwrap();
+    let stores = FileSessionStores::new(dir.path());
+    let pool = nenjo::concurrency::AdmissionPool::new(
+        "root executions",
+        1,
+        8,
+        std::time::Duration::from_millis(50),
+    );
+    let held = pool.acquire().await.unwrap();
+    let harness = Harness::builder(chat_provider_with_root_admission(pool).await)
+        .with_session_runtime(FileSessionRuntime::new(stores))
+        .build();
+    let session_id = Uuid::new_v4();
+
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let handle = harness
+            .chat(
+                nenjo_harness::ChatRequest::new("system", "first").with_session(session_id),
+                Buffered,
+            )
+            .await?;
+        handle.output().await
+    })
+    .await
+    .expect("first chat should not hang");
+    assert!(first.is_err());
+
+    let record = harness
+        .sessions()
+        .get(session_id)
+        .await
+        .unwrap()
+        .expect("session record");
+    assert_eq!(record.status, SessionStatus::Pending);
+    assert!(record.summary.last_error_summary.is_none());
+
+    let transcript = harness
+        .sessions()
+        .read_transcript(session_id, TranscriptQuery::default())
+        .await
+        .unwrap();
+    assert!(!transcript.iter().any(|event| matches!(
+        &event.payload,
+        SessionTranscriptEventPayload::SessionFailed { .. }
+    )));
+    assert!(transcript.iter().any(|event| matches!(
+        &event.payload,
+        SessionTranscriptEventPayload::TurnInterrupted { .. }
+    )));
+
+    drop(held);
+    let second = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let handle = harness
+            .chat(
+                nenjo_harness::ChatRequest::new("system", "second").with_session(session_id),
+                Buffered,
+            )
+            .await?;
+        handle.output().await
+    })
+    .await
+    .expect("second chat should not hang")
+    .expect("second chat succeeds");
+    assert_eq!(second.text, "ok");
+
+    let record = harness
+        .sessions()
+        .get(session_id)
+        .await
+        .unwrap()
+        .expect("session record");
+    assert_eq!(record.status, SessionStatus::Completed);
+    assert!(record.summary.last_error_summary.is_none());
 }
 
 #[tokio::test]

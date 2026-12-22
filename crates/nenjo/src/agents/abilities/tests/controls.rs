@@ -1,6 +1,7 @@
 //! Tests for ability controls behavior.
 
 use super::*;
+use crate::tools::WAIT_TOOL_NAME;
 
 #[test]
 fn async_operation_tools_are_generic_harness_tools() {
@@ -195,6 +196,59 @@ async fn unsupported_model_control_is_machine_readable() {
     assert_eq!(output["results"], serde_json::json!([]));
     assert_eq!(output["rejected"][0]["operation_id"], "media-1");
     assert_eq!(output["rejected"][0]["reason"], "unsupported_control");
+}
+
+#[tokio::test]
+async fn wait_for_missing_task_execution_returns_actionable_failure() {
+    let tools = build_async_operation_tools(AsyncOpManager::new());
+    let wait = tools
+        .iter()
+        .find(|tool| tool.name() == WAIT_TOOL_NAME)
+        .unwrap();
+
+    let result = wait
+        .execute(serde_json::json!({
+            "kind": "task_execution",
+            "seconds": 20
+        }))
+        .await
+        .unwrap();
+    assert!(!result.success);
+    let error = result.error.expect("missing task_execution hint");
+    assert!(error.contains("watch_execution_run"));
+    assert!(error.contains("list_task_execution_runs"));
+    assert!(error.contains("not a sleep") || error.contains("not local operations"));
+}
+
+#[tokio::test]
+async fn wait_timeout_with_open_ability_reports_no_queued_updates_and_elapsed() {
+    let async_ops = AsyncOpManager::new();
+    let tools = build_async_operation_tools(async_ops.clone());
+    start_model_visible_operation(
+        &async_ops,
+        AsyncOpKind::Ability,
+        AsyncControls::new(AsyncControl::Inspect).with(AsyncControl::Wait),
+    )
+    .await;
+    async_ops.drain_signals_now(AsyncOpWaitFilter::all()).await;
+    let wait = tools
+        .iter()
+        .find(|tool| tool.name() == WAIT_TOOL_NAME)
+        .unwrap();
+
+    let result = wait
+        .execute(serde_json::json!({
+            "kind": "ability",
+            "seconds": 1
+        }))
+        .await
+        .unwrap();
+    assert!(result.success);
+    let output: serde_json::Value = serde_json::from_str(result.output.as_text().unwrap()).unwrap();
+    assert_eq!(output["status"], "no_queued_updates");
+    assert_eq!(output["open_operations"], 1);
+    assert_eq!(output["matched_operations"], 1);
+    assert_eq!(output["elapsed_seconds"], 1);
 }
 
 async fn visible_generic_control_names(

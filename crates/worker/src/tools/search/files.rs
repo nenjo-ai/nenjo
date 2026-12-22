@@ -58,9 +58,18 @@ impl FileSearchEngine {
             });
         }
 
-        // Build full pattern anchored to workspace
+        // Build full pattern anchored to workspace.
+        //
+        // `glob` treats a trailing `**` as matching directories only, so a
+        // directory-prefix pattern such as `strategy/**` would never return
+        // files. Normalize recursive patterns to match files beneath the
+        // prefix as well.
         let workspace = &self.security.workspace_dir;
-        let full_pattern = workspace.join(pattern).to_string_lossy().to_string();
+        let normalized_pattern = normalize_glob_pattern(pattern);
+        let full_pattern = workspace
+            .join(&normalized_pattern)
+            .to_string_lossy()
+            .to_string();
 
         let entries = match glob::glob(&full_pattern) {
             Ok(paths) => paths,
@@ -122,7 +131,12 @@ impl FileSearchEngine {
         results.sort();
 
         let output = if results.is_empty() {
-            format!("No files matching pattern '{pattern}' found in workspace.")
+            let mut message = format!("No files matching pattern '{pattern}' found in workspace.");
+            if let Some(hint) = empty_result_hint(workspace, pattern) {
+                message.push(' ');
+                message.push_str(&hint);
+            }
+            message
         } else {
             use std::fmt::Write;
             let mut buf = results.join("\n");
@@ -142,6 +156,43 @@ impl FileSearchEngine {
             error: None,
         })
     }
+}
+
+/// Normalize a glob pattern so recursive directory prefixes match files.
+///
+/// The `glob` crate yields only directories for a trailing `**` component
+/// (`strategy/**`), while `strategy/**/*` yields files recursively. A bare
+/// `**` has the same issue.
+fn normalize_glob_pattern(pattern: &str) -> String {
+    let trimmed = pattern.trim();
+    if trimmed == "**" {
+        return "**/*".to_string();
+    }
+    if trimmed.ends_with("/**") {
+        return format!("{trimmed}/*");
+    }
+    trimmed.to_string()
+}
+
+/// When a file search returns nothing, point out an existing literal directory
+/// prefix so the model can distinguish "no matches" from a glob that needs
+/// recursive matching.
+fn empty_result_hint(workspace: &std::path::Path, pattern: &str) -> Option<String> {
+    let trimmed = pattern.trim();
+    let literal_prefix = trimmed
+        .split(['*', '?', '[', '{'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(['/', '\\']);
+    if literal_prefix.is_empty() {
+        return None;
+    }
+    if !workspace.join(literal_prefix).is_dir() {
+        return None;
+    }
+    Some(format!(
+        "Directory '{literal_prefix}' exists; if you meant to list files recursively, use '{literal_prefix}/**/*'."
+    ))
 }
 
 #[cfg(test)]
@@ -216,6 +267,55 @@ mod tests {
         assert!(result.output.contains("root.txt"));
         assert!(result.output.contains("mid.txt"));
         assert!(result.output.contains("leaf.txt"));
+    }
+
+    #[tokio::test]
+    async fn file_engine_directory_prefix_matches_recursive_files() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("strategy/sub")).unwrap();
+        std::fs::write(dir.path().join("strategy/a.txt"), "").unwrap();
+        std::fs::write(dir.path().join("strategy/sub/b.rs"), "").unwrap();
+
+        let tool = FileSearchEngine::new(test_security(dir.path().to_path_buf()));
+        let result = tool
+            .execute(json!({"pattern": "strategy/**"}))
+            .await
+            .unwrap();
+
+        assert!(result.success);
+        assert!(result.output.contains("strategy/a.txt"));
+        assert!(result.output.contains("strategy/sub/b.rs"));
+    }
+
+    #[tokio::test]
+    async fn file_engine_bare_recursive_matches_files() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("root.txt"), "").unwrap();
+        std::fs::write(dir.path().join("sub/nested.txt"), "").unwrap();
+
+        let tool = FileSearchEngine::new(test_security(dir.path().to_path_buf()));
+        let result = tool.execute(json!({"pattern": "**"})).await.unwrap();
+
+        assert!(result.success);
+        assert!(result.output.contains("root.txt"));
+        assert!(result.output.contains("sub/nested.txt"));
+    }
+
+    #[tokio::test]
+    async fn file_engine_empty_result_hints_existing_directory_prefix() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("strategy")).unwrap();
+        std::fs::write(dir.path().join("strategy/a.txt"), "").unwrap();
+
+        let tool = FileSearchEngine::new(test_security(dir.path().to_path_buf()));
+        let result = tool.execute(json!({"pattern": "strategy"})).await.unwrap();
+
+        assert!(result.success);
+        let output = result.output.text_content();
+        assert!(output.contains("No files matching pattern"));
+        assert!(output.contains("Directory 'strategy' exists"));
+        assert!(output.contains("strategy/**/*"));
     }
 
     #[tokio::test]

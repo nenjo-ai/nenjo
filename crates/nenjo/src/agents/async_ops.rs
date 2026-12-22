@@ -1058,7 +1058,8 @@ impl AsyncOpManager {
                 break self.drain_signals(filter.clone()).await;
             }
         };
-        let elapsed_seconds = started.elapsed().as_secs();
+        let elapsed = started.elapsed();
+        let elapsed_seconds = elapsed.as_secs();
         for operation in &selected {
             let id = operation.id.to_string();
             if updates.iter().any(|update| update.operation_id == id) {
@@ -1069,7 +1070,13 @@ impl AsyncOpManager {
                     .fetch_add(elapsed_seconds.max(1), Ordering::Relaxed);
             }
         }
-        let woken_by = classify_wake(&updates);
+        // Only call a real wait a timeout; an immediate return because nothing
+        // matched was open must not be reported as a zero-second timeout.
+        let woken_by = if updates.is_empty() && elapsed_seconds == 0 {
+            "no_updates"
+        } else {
+            classify_wake(&updates)
+        };
         AsyncOpWaitResult {
             requested_seconds,
             cap_seconds: WAIT_CAP_SECONDS,
@@ -2634,5 +2641,6 @@ mod tests {
 
         assert_eq!(result.elapsed_seconds, 0);
         assert!(result.updates.is_empty());
+        assert_eq!(result.woken_by, "no_updates");
     }
 }
