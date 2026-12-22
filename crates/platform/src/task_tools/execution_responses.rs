@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result, bail};
 use nenjo::Slug;
+use nenjo_events::TaskTerminalReason;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -58,7 +59,7 @@ pub struct ExecutionRunSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub terminal_reason: Option<String>,
+    pub terminal_reason: Option<TaskTerminalReason>,
 }
 
 /// Result returned by `list_task_execution_runs`.
@@ -122,7 +123,10 @@ impl PlatformExecutionRunRecord {
             (None, None) => bail!("platform execution response did not include a target slug"),
             (Some(_), Some(_)) => bail!("platform execution response included multiple targets"),
         };
-        let terminal_reason = self.error_code.clone();
+        let terminal_reason = self
+            .error_code
+            .as_deref()
+            .map(|code| TaskTerminalReason::from_code(code).unwrap_or(TaskTerminalReason::Unknown));
         let error = self.error_summary.or(self.error_code);
         Ok(ExecutionRunSummary {
             id: self.id,
@@ -244,8 +248,8 @@ mod tests {
             Some("Model provider request failed")
         );
         assert_eq!(
-            summary.terminal_reason.as_deref(),
-            Some("model_provider_error")
+            summary.terminal_reason,
+            Some(TaskTerminalReason::ModelProviderError)
         );
     }
 

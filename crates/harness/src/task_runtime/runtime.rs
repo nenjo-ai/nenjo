@@ -18,8 +18,8 @@ use super::store::{
     CancellationOutcome, ContinuationOutcome, EnqueueOutcome, OccurrenceOutcome, TaskRuntimeStore,
 };
 use super::types::{
-    TaskExecutionState, TaskExecutorOutcome, TaskInboxAction, TaskInboxItem, TaskRuntimeEvent,
-    TaskSchedule, TaskSubmission, TaskTrigger,
+    TaskExecutionState, TaskExecutorOutcome, TaskInboxAction, TaskInboxItem, TaskRejection,
+    TaskRuntimeEvent, TaskSchedule, TaskSubmission, TaskTerminalReason, TaskTrigger,
 };
 
 /// Durable inbox, shared concurrency gate, and local schedule coordinator.
@@ -45,7 +45,7 @@ struct PreparedScheduleOccurrence {
     scheduled_for: DateTime<Utc>,
     next_run_at: Option<DateTime<Utc>>,
     item: TaskInboxItem,
-    rejection: Option<String>,
+    rejection: Option<TaskRejection>,
 }
 
 impl<S, Execute> Clone for TaskRuntime<S, Execute> {
@@ -363,9 +363,15 @@ where
             };
             let item = TaskInboxItem::queued(submission, now);
             let rejection = if index < last_index {
-                Some("missed scheduled occurrence (misfire policy run_once)".to_string())
+                Some(TaskRejection {
+                    reason: "missed scheduled occurrence (misfire policy run_once)".to_string(),
+                    terminal_reason: TaskTerminalReason::ScheduleMissed,
+                })
             } else {
-                (!schedule.runnable).then(|| "task is not runnable".to_string())
+                (!schedule.runnable).then(|| TaskRejection {
+                    reason: "task is not runnable".to_string(),
+                    terminal_reason: TaskTerminalReason::WorkerInboxRejected,
+                })
             };
             occurrences.push(PreparedScheduleOccurrence {
                 schedule_id: schedule.id,
@@ -419,7 +425,7 @@ fn state_from_executor_result(result: Result<TaskExecutorOutcome>) -> TaskExecut
         Ok(TaskExecutorOutcome::WaitingForHuman) => TaskExecutionState::WaitingForHuman,
         Err(error) => {
             let error = error_chain(&error);
-            let terminal_reason = crate::task_session::classify_failure(&error, true).to_string();
+            let terminal_reason = crate::task_session::classify_failure(&error, true);
             TaskExecutionState::Failed {
                 error,
                 terminal_reason,

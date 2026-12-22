@@ -235,7 +235,7 @@ where
         } else {
             session_failed_events(
                 execution_run_id,
-                "step_failed",
+                nenjo_events::TaskTerminalReason::StepFailed,
                 "routine step verdict was fail",
             )
         };

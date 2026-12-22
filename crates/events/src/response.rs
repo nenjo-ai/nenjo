@@ -175,6 +175,100 @@ impl ExecutionEventPayload {
 // Top-level response wrapper
 // ---------------------------------------------------------------------------
 
+/// Canonical machine-readable reason for a terminal task or routine failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskTerminalReason {
+    FailedBeforeStart,
+    ModelProviderError,
+    BudgetExhausted,
+    QueueTimeout,
+    QueueFull,
+    WorktreeSetupFailed,
+    ExecutionAlreadyActive,
+    TaskAlreadyActive,
+    PreviouslyFailed,
+    TaskExecutionFailed,
+    StepFailed,
+    ScheduleMissed,
+    WorkerInboxRejected,
+    WorkerInboxFailed,
+    DispatchFailed,
+    Failed,
+    #[default]
+    Internal,
+    #[serde(other)]
+    Unknown,
+}
+
+impl TaskTerminalReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FailedBeforeStart => "failed_before_start",
+            Self::ModelProviderError => "model_provider_error",
+            Self::BudgetExhausted => "budget_exhausted",
+            Self::QueueTimeout => "queue_timeout",
+            Self::QueueFull => "queue_full",
+            Self::WorktreeSetupFailed => "worktree_setup_failed",
+            Self::ExecutionAlreadyActive => "execution_already_active",
+            Self::TaskAlreadyActive => "task_already_active",
+            Self::PreviouslyFailed => "previously_failed",
+            Self::TaskExecutionFailed => "task_execution_failed",
+            Self::StepFailed => "step_failed",
+            Self::ScheduleMissed => "schedule_missed",
+            Self::WorkerInboxRejected => "worker_inbox_rejected",
+            Self::WorkerInboxFailed => "worker_inbox_failed",
+            Self::DispatchFailed => "dispatch_failed",
+            Self::Failed => "failed",
+            Self::Internal => "internal",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parse a wire/database value into the canonical enum.
+    pub fn from_code(value: &str) -> Option<Self> {
+        Some(match value {
+            "failed_before_start" => Self::FailedBeforeStart,
+            "model_provider_error" => Self::ModelProviderError,
+            "budget_exhausted" => Self::BudgetExhausted,
+            "queue_timeout" => Self::QueueTimeout,
+            "queue_full" => Self::QueueFull,
+            "worktree_setup_failed" => Self::WorktreeSetupFailed,
+            "execution_already_active" => Self::ExecutionAlreadyActive,
+            "task_already_active" => Self::TaskAlreadyActive,
+            "previously_failed" => Self::PreviouslyFailed,
+            "task_execution_failed" => Self::TaskExecutionFailed,
+            "step_failed" => Self::StepFailed,
+            "schedule_missed" => Self::ScheduleMissed,
+            "worker_inbox_rejected" => Self::WorkerInboxRejected,
+            "worker_inbox_failed" => Self::WorkerInboxFailed,
+            "dispatch_failed" => Self::DispatchFailed,
+            "failed" => Self::Failed,
+            "internal" => Self::Internal,
+            "unknown" => Self::Unknown,
+            _ => return None,
+        })
+    }
+}
+
+impl std::fmt::Display for TaskTerminalReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TaskTerminalReason {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::from_code(value).ok_or(())
+    }
+}
+
+fn default_rejected_terminal_reason() -> TaskTerminalReason {
+    TaskTerminalReason::WorkerInboxRejected
+}
+
 /// Lifecycle state maintained by the worker's durable task inbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -183,9 +277,17 @@ pub enum TaskExecutionState {
     Running,
     WaitingForHuman,
     Completed,
-    Failed { error: String },
+    Failed {
+        error: String,
+        #[serde(default)]
+        terminal_reason: TaskTerminalReason,
+    },
     Cancelled,
-    Rejected { reason: String },
+    Rejected {
+        reason: String,
+        #[serde(default = "default_rejected_terminal_reason")]
+        terminal_reason: TaskTerminalReason,
+    },
 }
 
 /// Trigger accepted by an immediate platform-to-worker task command.
@@ -1560,6 +1662,7 @@ mod tests {
             task_id: Uuid::nil(),
             state: TaskExecutionState::Failed {
                 error: "provider unavailable".to_string(),
+                terminal_reason: TaskTerminalReason::ModelProviderError,
             },
             origin: TaskExecutionOrigin::Schedule {
                 schedule_id: Uuid::nil(),
@@ -1576,6 +1679,7 @@ mod tests {
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["state"]["status"], "failed");
         assert_eq!(json["state"]["error"], "provider unavailable");
+        assert_eq!(json["state"]["terminal_reason"], "model_provider_error");
         assert_eq!(json["origin"]["kind"], "schedule");
         assert_eq!(json["origin"]["target"]["kind"], "routine");
         assert!(serde_json::from_value::<Response>(json).is_ok());

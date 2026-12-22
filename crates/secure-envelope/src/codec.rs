@@ -717,32 +717,6 @@ impl SecureEnvelopeCodec {
             }
         })
     }
-
-    fn redact_task_failure(error: &str) -> String {
-        const TERMINAL_REASONS: &[&str] = &[
-            "failed_before_start",
-            "model_provider_error",
-            "budget_exhausted",
-            "internal",
-            "queue_timeout",
-            "queue_full",
-            "worktree_setup_failed",
-            "execution_already_active",
-            "task_already_active",
-            "failed",
-            "previously_failed",
-            "task_execution_failed",
-        ];
-        if TERMINAL_REASONS.contains(&error.trim()) {
-            return error.trim().to_string();
-        }
-        if let Some((reason, _)) = error.split_once(": ")
-            && TERMINAL_REASONS.contains(&reason.trim())
-        {
-            return format!("{}: Execution failed", reason.trim());
-        }
-        "Execution failed".to_string()
-    }
 }
 
 #[async_trait]
@@ -1173,17 +1147,22 @@ impl EnvelopeCodec for SecureEnvelopeCodec {
                 recovered,
             } => {
                 let state = match state {
-                    nenjo_events::TaskExecutionState::Failed { error } => {
-                        nenjo_events::TaskExecutionState::Failed {
-                            error: Self::redact_task_failure(&error),
-                        }
-                    }
-                    nenjo_events::TaskExecutionState::Rejected { reason } => {
-                        nenjo_events::TaskExecutionState::Rejected {
-                            reason: Self::redact_error_text(Some(reason), "Execution rejected")
-                                .expect("present reason remains present"),
-                        }
-                    }
+                    nenjo_events::TaskExecutionState::Failed {
+                        error,
+                        terminal_reason,
+                    } => nenjo_events::TaskExecutionState::Failed {
+                        error: Self::redact_error_text(Some(error), "Execution failed")
+                            .expect("present error remains present"),
+                        terminal_reason,
+                    },
+                    nenjo_events::TaskExecutionState::Rejected {
+                        reason,
+                        terminal_reason,
+                    } => nenjo_events::TaskExecutionState::Rejected {
+                        reason: Self::redact_error_text(Some(reason), "Execution rejected")
+                            .expect("present reason remains present"),
+                        terminal_reason,
+                    },
                     other => other,
                 };
                 Ok(Some(Response::TaskExecutionState {
@@ -1278,19 +1257,45 @@ mod tests {
         }
     }
 
-    #[test]
-    fn task_failure_redaction_preserves_only_the_structured_reason() {
+    #[tokio::test]
+    async fn task_failure_redaction_preserves_the_typed_reason() {
+        let actor_user_id = Uuid::new_v4();
+        let provider = StubKeyProvider {
+            user_keys: Arc::new(RwLock::new(HashMap::new())),
+        };
+        let codec = SecureEnvelopeCodec::new(provider, Uuid::new_v4());
+        let response = Response::TaskExecutionState {
+            execution_run_id: Uuid::new_v4(),
+            task_id: Uuid::new_v4(),
+            state: nenjo_events::TaskExecutionState::Failed {
+                error: "secret provider body".to_string(),
+                terminal_reason: nenjo_events::TaskTerminalReason::ModelProviderError,
+            },
+            origin: nenjo_events::TaskExecutionOrigin::Manual,
+            revision: 1,
+            recovered: false,
+        };
+
+        let encoded = codec
+            .encode_response(&CodecContext::for_actor(actor_user_id), response)
+            .await
+            .expect("task failure response encodes")
+            .expect("task failure response is retained");
+        let Response::TaskExecutionState {
+            state:
+                nenjo_events::TaskExecutionState::Failed {
+                    error,
+                    terminal_reason,
+                },
+            ..
+        } = encoded
+        else {
+            panic!("expected task execution state response");
+        };
+        assert_eq!(error, "Execution failed");
         assert_eq!(
-            SecureEnvelopeCodec::redact_task_failure("model_provider_error: secret provider body"),
-            "model_provider_error: Execution failed"
-        );
-        assert_eq!(
-            SecureEnvelopeCodec::redact_task_failure("secret provider body"),
-            "Execution failed"
-        );
-        assert_eq!(
-            SecureEnvelopeCodec::redact_task_failure("queue_timeout"),
-            "queue_timeout"
+            terminal_reason,
+            nenjo_events::TaskTerminalReason::ModelProviderError
         );
     }
 

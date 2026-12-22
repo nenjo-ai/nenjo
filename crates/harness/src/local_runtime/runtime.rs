@@ -1338,7 +1338,7 @@ mod tests {
                 &grant,
                 crate::task_session::session_failed_events(
                     session_id,
-                    "model_provider_error",
+                    nenjo_events::TaskTerminalReason::ModelProviderError,
                     "provider returned 500",
                 ),
             )

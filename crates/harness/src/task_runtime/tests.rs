@@ -19,7 +19,7 @@ use uuid::Uuid;
 #[cfg(feature = "local-runtime")]
 use super::{
     ContinuationOutcome, TaskExecutorOutcome, TaskInboxAction, TaskRuntime, TaskSubmission,
-    TaskTrigger,
+    TaskTerminalReason, TaskTrigger,
 };
 use super::{TaskContent, TaskExecutionTarget, TaskSchedule};
 #[cfg(feature = "local-runtime")]
@@ -194,7 +194,7 @@ async fn handled_executor_failure_is_persisted_as_failed() {
         |_submission, _action, _cancellation| async {
             Ok(TaskExecutorOutcome::Failed {
                 error: "expected failure".to_string(),
-                terminal_reason: "internal".to_string(),
+                terminal_reason: TaskTerminalReason::Internal,
             })
         },
         1,
@@ -238,7 +238,7 @@ async fn handled_executor_failure_is_persisted_as_failed() {
         failed.state,
         super::TaskExecutionState::Failed {
             error: "expected failure".to_string(),
-            terminal_reason: "internal".to_string(),
+            terminal_reason: TaskTerminalReason::Internal,
         }
     );
 }
@@ -475,7 +475,7 @@ async fn missed_schedule_occurrences_are_recorded_before_the_latest_due_run() {
             continue;
         }
         match event.item.state {
-            super::TaskExecutionState::Rejected { reason } => {
+            super::TaskExecutionState::Rejected { reason, .. } => {
                 assert!(reason.contains("missed scheduled occurrence"));
                 rejected.push(scheduled_for);
             }

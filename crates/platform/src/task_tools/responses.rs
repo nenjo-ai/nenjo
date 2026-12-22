@@ -6,7 +6,9 @@
 //! used by the manifest resource tools.
 
 use nenjo::Slug;
-use nenjo_events::{TaskScheduleDefinition, TaskScheduleEnd, TaskScheduleRecurrence};
+use nenjo_events::{
+    TaskScheduleDefinition, TaskScheduleEnd, TaskScheduleRecurrence, TaskTerminalReason,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -70,7 +72,7 @@ pub struct TaskDocument {
     pub updated_at: String,
     pub completed_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_error_code: Option<String>,
+    pub last_error_code: Option<TaskTerminalReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error_summary: Option<String>,
 }
@@ -142,7 +144,7 @@ pub(super) struct PlatformTaskRecord {
     pub updated_at: String,
     pub completed_at: Option<String>,
     #[serde(default)]
-    pub last_error_code: Option<String>,
+    pub last_error_code: Option<TaskTerminalReason>,
     #[serde(default)]
     pub last_error_summary: Option<String>,
 }

@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use nenjo::{ProjectLocation, Slug, TaskInput};
-use nenjo_events::{Response, StepAgent};
+use nenjo_events::{Response, StepAgent, TaskTerminalReason};
 use nenjo_models::ArtifactRef;
 
 use nenjo_harness::events::HarnessEvent;
@@ -242,8 +242,9 @@ where
                 let terminal_reason = record
                     .summary
                     .last_error_code
-                    .clone()
-                    .unwrap_or_else(|| "failed".to_string());
+                    .as_deref()
+                    .and_then(TaskTerminalReason::from_code)
+                    .unwrap_or(TaskTerminalReason::PreviouslyFailed);
                 Some((
                     TaskExecutionOutcome::failed("Previously failed", 0, 0),
                     TaskExecutorOutcome::Failed {
@@ -302,7 +303,7 @@ where
             TaskExecutionOutcome::failed(&error, 0, 0),
             TaskExecutorOutcome::Failed {
                 error,
-                terminal_reason: "execution_already_active".to_string(),
+                terminal_reason: TaskTerminalReason::ExecutionAlreadyActive,
             },
         ));
     }
@@ -323,7 +324,7 @@ where
                 TaskExecutionOutcome::failed(&error, 0, 0),
                 TaskExecutorOutcome::Failed {
                     error,
-                    terminal_reason: "task_already_active".to_string(),
+                    terminal_reason: TaskTerminalReason::TaskAlreadyActive,
                 },
             ));
         }
@@ -508,7 +509,7 @@ where
                     execution_run_id,
                     status: SessionStatus::Failed,
                     title: Some(title),
-                    error_code: Some("worktree_setup_failed"),
+                    error_code: Some(TaskTerminalReason::WorktreeSetupFailed),
                     error_summary: Some(&error_msg),
                 };
                 upsert_task_session(
@@ -528,7 +529,7 @@ where
                     TaskExecutionOutcome::failed(&error_msg, 0, 0),
                     TaskExecutorOutcome::Failed {
                         error: error_msg,
-                        terminal_reason: "worktree_setup_failed".to_string(),
+                        terminal_reason: TaskTerminalReason::WorktreeSetupFailed,
                     },
                 ));
             }
@@ -698,7 +699,7 @@ where
             outcome,
             TaskExecutorOutcome::Failed {
                 error,
-                terminal_reason: error_code.to_string(),
+                terminal_reason: error_code,
             },
         ));
     }
@@ -1227,7 +1228,7 @@ where
         let terminal_reason = failure_code(&harness.sessions(), execution_run_id, &error).await;
         TaskExecutorOutcome::Failed {
             error,
-            terminal_reason: terminal_reason.to_string(),
+            terminal_reason,
         }
     };
     Ok(task_execution_result(

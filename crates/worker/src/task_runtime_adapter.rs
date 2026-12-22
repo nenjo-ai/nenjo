@@ -215,10 +215,17 @@ pub(crate) fn task_runtime_response(event: TaskRuntimeEvent) -> Response {
             error,
             terminal_reason,
         } => WireTaskExecutionState::Failed {
-            error: wire_task_failure_error(&error, &terminal_reason),
+            error,
+            terminal_reason,
         },
         TaskExecutionState::Cancelled => WireTaskExecutionState::Cancelled,
-        TaskExecutionState::Rejected { reason } => WireTaskExecutionState::Rejected { reason },
+        TaskExecutionState::Rejected {
+            reason,
+            terminal_reason,
+        } => WireTaskExecutionState::Rejected {
+            reason,
+            terminal_reason,
+        },
     };
     let origin = match item.submission.trigger {
         TaskTrigger::Manual => TaskExecutionOrigin::Manual,
@@ -247,14 +254,6 @@ pub(crate) fn task_runtime_response(event: TaskRuntimeEvent) -> Response {
     }
 }
 
-fn wire_task_failure_error(error: &str, terminal_reason: &str) -> String {
-    let reason = terminal_reason.trim();
-    if reason.is_empty() || error.starts_with(&format!("{reason}: ")) {
-        return error.to_string();
-    }
-    format!("{reason}: {error}")
-}
-
 /// Map a durable inbox item's lifecycle into the watch state vocabulary.
 pub(crate) fn task_execution_watch_state(state: &TaskExecutionState) -> TaskExecutionWatchState {
     match state {
@@ -266,7 +265,7 @@ pub(crate) fn task_execution_watch_state(state: &TaskExecutionState) -> TaskExec
             error: error.clone(),
         },
         TaskExecutionState::Cancelled => TaskExecutionWatchState::Cancelled,
-        TaskExecutionState::Rejected { reason } => TaskExecutionWatchState::Rejected {
+        TaskExecutionState::Rejected { reason, .. } => TaskExecutionWatchState::Rejected {
             reason: reason.clone(),
         },
     }
@@ -446,6 +445,7 @@ mod tests {
         Command, EncryptedPayload, ExecutionEventPayload, Response, TaskExecuteContent,
         TaskExecutionState as WireTaskExecutionState, TaskExecutionTarget, TaskExecutionTrigger,
         TaskScheduleAssignment, TaskScheduleDefinition, TaskScheduleEnd, TaskScheduleRecurrence,
+        TaskTerminalReason,
     };
     use nenjo_harness::{
         TaskContent, TaskExecutionState, TaskInboxItem, TaskRuntimeEvent, TaskSubmission,
@@ -716,7 +716,7 @@ mod tests {
         assert_eq!(
             update(TaskExecutionState::Failed {
                 error: "provider timeout".to_string(),
-                terminal_reason: "model_provider_error".to_string(),
+                terminal_reason: TaskTerminalReason::ModelProviderError,
             })
             .state,
             TaskExecutionWatchState::Failed {
@@ -730,6 +730,7 @@ mod tests {
         assert_eq!(
             update(TaskExecutionState::Rejected {
                 reason: "overlapping execution".to_string(),
+                terminal_reason: TaskTerminalReason::WorkerInboxRejected,
             })
             .state,
             TaskExecutionWatchState::Rejected {
@@ -739,19 +740,24 @@ mod tests {
     }
 
     #[test]
-    fn failed_runtime_state_encodes_the_terminal_reason_prefix() {
+    fn failed_runtime_state_preserves_the_typed_terminal_reason() {
         let event = runtime_event(TaskExecutionState::Failed {
             error: "provider returned 500".to_string(),
-            terminal_reason: "model_provider_error".to_string(),
+            terminal_reason: TaskTerminalReason::ModelProviderError,
         });
         let Response::TaskExecutionState {
-            state: WireTaskExecutionState::Failed { error },
+            state:
+                WireTaskExecutionState::Failed {
+                    error,
+                    terminal_reason,
+                },
             ..
         } = super::task_runtime_response(event)
         else {
             panic!("expected task execution state response");
         };
-        assert_eq!(error, "model_provider_error: provider returned 500");
+        assert_eq!(error, "provider returned 500");
+        assert_eq!(terminal_reason, TaskTerminalReason::ModelProviderError);
     }
 
     #[test]

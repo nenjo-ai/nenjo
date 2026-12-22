@@ -15,7 +15,8 @@ pub use store::{
 };
 pub use types::{
     TaskContent, TaskExecutionState, TaskExecutionTarget, TaskExecutorOutcome, TaskInboxAction,
-    TaskInboxItem, TaskRuntimeEvent, TaskSchedule, TaskSubmission, TaskTrigger,
+    TaskInboxItem, TaskRejection, TaskRuntimeEvent, TaskSchedule, TaskSubmission,
+    TaskTerminalReason, TaskTrigger,
 };
 
 #[cfg(test)]
