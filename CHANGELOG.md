@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.48.0](https://github.com/nenjo-ai/nenjo/compare/v0.47.0...v0.48.0) - 2026-12-22
+
+### Fixed
+
+- *(harness,worker)* harden wait, session_read, search, and failure state ([#152](https://github.com/nenjo-ai/nenjo/pull/152))
+- *(harness,worker)* stabilize turn lifecycle and tool transcript contracts ([#151](https://github.com/nenjo-ai/nenjo/pull/151))
+- routine session failure visibility and scheduling ([#150](https://github.com/nenjo-ai/nenjo/pull/150))
+- *(task-runtime)* anchor schedules to base slots and isolate invalid schedules ([#148](https://github.com/nenjo-ai/nenjo/pull/148))
+
+### Other
+
+- update Cargo.toml dependencies
+- Finalized core feature improvements ([#56](https://github.com/nenjo-ai/nenjo/pull/56))
+
 ### Added
 
 - `session_read` includes `last_seq`, `event_count`, and `after_seq_beyond_last` in its envelope so past-end reads are distinguishable from zero-event sessions.
@@ -22,12 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `search(mode=files)` treats `dir/**` and `**` as recursive file patterns, and empty results point out an existing directory prefix with a `dir/**/*` suggestion.
-- Chat sessions keep root admission queue timeout/full failures retryable (`pending`) instead of recording a terminal `session_failed`, and successful completion clears any stale `last_error_summary`/`last_error_code`.
+- Chat sessions keep root admission queue timeout/full failures retryable (`pending`) instead of recording a terminal `session_failed`; entering `pending` or `completed` clears stale `last_error_summary`/`last_error_code`, and abandoned pending sessions expire through the parked-session timeout.
 - The `read` tool returns a typed `{content, truncated, next_start_line, total_lines, truncation_reason, notice}` envelope; truncation notices are no longer spliced into file content and the returned shape is identical for bounded and full reads.
 - Failed task executions carry a structured terminal reason, missed schedule occurrences are recorded as explicit execution history rows, and task records retain `last_error_summary`.
 - Routine lanes that never start because worker capacity admission fails are skipped instead of failing the whole routine; step sessions record the queue wait duration and capacity.
 - Routine-triggered sessions use a `routine:<slug>` attribution, and legacy null-agent task sessions are backfilled on recovery.
-- Waiting sessions expire to `cancelled` with a `parked_timeout` reason, and `session_list(status=waiting)` reports waiting age and reason.
+- Waiting and pending sessions expire to `cancelled` with a `parked_timeout` reason, and `session_list(status=waiting)` reports waiting age and reason.
 - `shell` reports heredoc/here-string redirection as `output_redirection` and rejects `cd` prefixes with `no_cd` instead of misclassifying heredoc body tokens as outside-workspace paths.
 - Stalled schedule catch-up is capped at 512 retained missed occurrences; when a stall outlasts the cap, the schedule jumps directly to the first future occurrence instead of replaying stale slots on every tick.
 - Cancelling a routine run terminates its still-active step sessions with `cancelled` status and a `turn_interrupted` terminal event.
