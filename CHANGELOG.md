@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.49.0](https://github.com/nenjo-ai/nenjo/compare/v0.48.0...v0.49.0) - 2026-12-23
+
+### Fixed
+
+- *(harness,worker)* recover pending-session, async-wait, and search followups ([#155](https://github.com/nenjo-ai/nenjo/pull/155))
+- *(harness,worker,platform)* resolve remaining audit remediation issues ([#154](https://github.com/nenjo-ai/nenjo/pull/154))
+
+### Other
+
+- Finalized core feature improvements ([#56](https://github.com/nenjo-ai/nenjo/pull/56))
+
 ## [0.48.0](https://github.com/nenjo-ai/nenjo/compare/v0.47.0...v0.48.0) - 2026-12-22
 
 ### Fixed
