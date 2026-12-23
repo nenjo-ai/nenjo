@@ -1045,6 +1045,348 @@ fn resolve_server_spec_with(
     }
 }
 
+const AGENT_BROWSER_SNAPSHOT_TOOL: &str = "agent_browser_snapshot";
+const AGENT_BROWSER_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+const AGENT_BROWSER_MAX_SNAPSHOT_CHARS: usize = 12_000;
+const AGENT_BROWSER_STALE_REF_DESCRIPTION: &str = " Element refs from agent_browser_snapshot are scoped to the latest snapshot and go stale after any page re-render or navigation; take a fresh agent_browser_snapshot before reusing refs. Stale-ref failures include a fresh snapshot when available.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BrowserSelectorHint {
+    Selector(String),
+    Ref(String),
+    RoleName { role: String, name: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotEntry {
+    ref_id: String,
+    role: String,
+    name: String,
+    line: String,
+}
+
+fn extract_between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
+    let rest = text.split_once(start)?.1;
+    let end_index = rest.find(end)?;
+    Some(&rest[..end_index])
+}
+
+fn is_agent_browser_ref_id(value: &str) -> bool {
+    let Some(digits) = value.strip_prefix('e') else {
+        return false;
+    };
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
+fn normalize_ref_selector(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed
+        .strip_prefix('@')
+        .or_else(|| trimmed.strip_prefix("ref="))
+        .unwrap_or(trimmed);
+    is_agent_browser_ref_id(trimmed).then(|| trimmed.to_string())
+}
+
+fn classify_selector_hint(raw: &str) -> BrowserSelectorHint {
+    let value = raw.trim();
+    if let Some(ref_id) = normalize_ref_selector(value) {
+        BrowserSelectorHint::Ref(ref_id)
+    } else {
+        BrowserSelectorHint::Selector(value.to_string())
+    }
+}
+
+fn extract_role_name(error: &str) -> Option<(String, String)> {
+    let (_, role_tail) = error.split_once("role=")?;
+    let role = role_tail
+        .split_whitespace()
+        .next()?
+        .trim_end_matches([',', '.'])
+        .to_string();
+    let (_, name_tail) = error.split_once("name=")?;
+    let name = name_tail
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split(" cannot be recovered")
+        .next()
+        .unwrap_or("")
+        .split(". Run")
+        .next()
+        .unwrap_or("")
+        .split(". Take")
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches([',', '.'])
+        .to_string();
+    (!role.is_empty() && !name.is_empty()).then_some((role, name))
+}
+
+fn extract_ref_id(error: &str) -> Option<String> {
+    let chars = error.char_indices().collect::<Vec<_>>();
+    for (index, (byte_index, ch)) in chars.iter().enumerate() {
+        if *ch != 'e' {
+            continue;
+        }
+        let previous_ok = index == 0
+            || chars[index - 1].1.is_whitespace()
+            || matches!(chars[index - 1].1, '@' | ':' | '\'' | '"' | '[' | '=' | '(');
+        if !previous_ok {
+            continue;
+        }
+        let digits_start = byte_index + ch.len_utf8();
+        let digits = error[digits_start..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>();
+        if !digits.is_empty() {
+            return Some(format!("e{digits}"));
+        }
+    }
+    None
+}
+
+fn classify_stale_browser_error(error: &str) -> Option<BrowserSelectorHint> {
+    if error.contains("role=")
+        && error.contains("name=")
+        && let Some((role, name)) = extract_role_name(error)
+    {
+        return Some(BrowserSelectorHint::RoleName { role, name });
+    }
+    if let Some(rest) = error.split_once("Selector ").map(|(_, tail)| tail)
+        && let Some((raw, _)) = rest.split_once(" did not match any element")
+    {
+        let selector = raw.trim().trim_matches(['\'', '"']);
+        if !selector.is_empty() {
+            return Some(classify_selector_hint(selector));
+        }
+    }
+    if let Some(selector) = extract_between(error, "Invalid selector '", "':") {
+        return Some(classify_selector_hint(selector));
+    }
+    if let Some(rest) = error
+        .split_once("Element not found: ")
+        .map(|(_, tail)| tail)
+    {
+        let selector = rest.lines().next().unwrap_or("").trim();
+        if !selector.is_empty() {
+            return Some(classify_selector_hint(selector));
+        }
+    }
+    if error.contains("Unknown ref")
+        || error.contains("is stale")
+        || error.contains("Stale ref")
+        || error.contains("no longer loaded")
+        || error.contains("fresh ref")
+        || error.contains("does not exist")
+    {
+        return extract_ref_id(error).map(BrowserSelectorHint::Ref);
+    }
+    None
+}
+
+fn agent_browser_snapshot_args(args: &serde_json::Value) -> serde_json::Value {
+    let mut snapshot_args = serde_json::Map::new();
+    for key in ["namespace", "session", "restore", "restoreSave"] {
+        if let Some(value) = args.get(key) {
+            snapshot_args.insert(key.to_string(), value.clone());
+        }
+    }
+    serde_json::Value::Object(snapshot_args)
+}
+
+fn parse_snapshot_entries(snapshot: &str) -> Vec<SnapshotEntry> {
+    let mut entries = Vec::new();
+    for line in snapshot.lines() {
+        let trimmed = line.trim();
+        let Some(ref_position) = trimmed.rfind("[ref=") else {
+            continue;
+        };
+        let ref_value = &trimmed[ref_position + 5..];
+        let Some(ref_end) = ref_value.find(']') else {
+            continue;
+        };
+        let ref_id = &ref_value[..ref_end];
+        if !is_agent_browser_ref_id(ref_id) {
+            continue;
+        }
+        let content = trimmed.trim_start_matches('-').trim();
+        let mut parts = content.splitn(2, char::is_whitespace);
+        let role = parts.next().unwrap_or("").trim().to_string();
+        let rest = parts.next().unwrap_or("");
+        let name = rest
+            .find('"')
+            .and_then(|start| rest[start + 1..].split('"').next())
+            .unwrap_or("")
+            .to_string();
+        entries.push(SnapshotEntry {
+            ref_id: ref_id.to_string(),
+            role,
+            name,
+            line: trimmed.to_string(),
+        });
+    }
+    entries
+}
+
+fn normalized_match_token(selector: &str) -> String {
+    selector
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn browser_match_distance(left: &str, right: &str) -> usize {
+    let left = left.chars().collect::<Vec<_>>();
+    let right = right.chars().collect::<Vec<_>>();
+    if left.is_empty() {
+        return right.len();
+    }
+    if right.is_empty() {
+        return left.len();
+    }
+    let mut previous = (0..=right.len()).collect::<Vec<_>>();
+    let mut current = vec![0; right.len() + 1];
+    for (left_index, left_char) in left.iter().enumerate() {
+        current[0] = left_index + 1;
+        for (right_index, right_char) in right.iter().enumerate() {
+            current[right_index + 1] = (previous[right_index]
+                + usize::from(left_char != right_char))
+            .min(previous[right_index + 1] + 1)
+            .min(current[right_index] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()]
+}
+
+fn similarity_score(needle: &str, candidate: &str) -> Option<u32> {
+    if candidate.is_empty() {
+        return None;
+    }
+    let mut best = None;
+    if candidate.contains(needle) || needle.contains(candidate) {
+        best = Some(850);
+    }
+    let distance = browser_match_distance(needle, candidate);
+    let max_len = needle.chars().count().max(candidate.chars().count()).max(1);
+    if distance * 2 <= max_len {
+        let similarity = ((max_len - distance) * 1_000 / max_len) as u32;
+        let score = 300 + similarity / 2;
+        best = Some(best.map_or(score, |current: u32| current.max(score)));
+    }
+    best
+}
+
+fn selector_match_score(selector: &str, needle: &str, entry: &SnapshotEntry) -> Option<u32> {
+    let role = normalized_match_token(&entry.role);
+    let name = normalized_match_token(&entry.name);
+    let selector_scoped = matches!(selector.chars().next(), Some('#' | '.' | '['));
+    if !selector_scoped && (name == needle || role == needle) {
+        return Some(1_000);
+    }
+    let mut best = similarity_score(needle, &name);
+    if !selector_scoped && let Some(role_score) = similarity_score(needle, &role) {
+        best = Some(best.map_or(role_score, |score| score.max(role_score)));
+    }
+    if best.is_none() && entry.line.to_ascii_lowercase().contains(needle) {
+        best = Some(400);
+    }
+    best
+}
+
+fn nearest_snapshot_entry<'a>(
+    hint: &BrowserSelectorHint,
+    entries: &'a [SnapshotEntry],
+) -> Option<&'a SnapshotEntry> {
+    match hint {
+        BrowserSelectorHint::RoleName { role, name } => entries
+            .iter()
+            .find(|entry| {
+                entry.role.eq_ignore_ascii_case(role) && entry.name.eq_ignore_ascii_case(name)
+            })
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|entry| entry.name.eq_ignore_ascii_case(name))
+            }),
+        BrowserSelectorHint::Selector(selector) => {
+            let needle = normalized_match_token(selector);
+            if needle.is_empty() {
+                return None;
+            }
+            let mut best: Option<(u32, &SnapshotEntry)> = None;
+            let mut tied = false;
+            for entry in entries {
+                let Some(score) = selector_match_score(selector, &needle, entry) else {
+                    continue;
+                };
+                match best {
+                    None => {
+                        best = Some((score, entry));
+                        tied = false;
+                    }
+                    Some((best_score, _)) if score > best_score => {
+                        best = Some((score, entry));
+                        tied = false;
+                    }
+                    Some((best_score, _)) if score == best_score => tied = true,
+                    _ => {}
+                }
+            }
+            if tied {
+                None
+            } else {
+                best.map(|(_, entry)| entry)
+            }
+        }
+        BrowserSelectorHint::Ref(_) => None,
+    }
+}
+
+fn format_browser_recovery(
+    original_error: &str,
+    hint: &BrowserSelectorHint,
+    snapshot: Option<&str>,
+) -> String {
+    let mut message = String::from(original_error.trim_end());
+    message.push_str("\n\nElement refs go stale after any page re-render or navigation.");
+    match snapshot {
+        Some(snapshot) => {
+            let entries = parse_snapshot_entries(snapshot);
+            if let Some(entry) = nearest_snapshot_entry(hint, &entries) {
+                message.push_str(&format!(
+                    "\nNearest matching element: {} (use selector \"@{}\")",
+                    entry.line, entry.ref_id
+                ));
+            }
+            message.push_str(
+                "\nUse a ref from this fresh snapshot; call agent_browser_snapshot again after the next re-render:\n",
+            );
+            if snapshot.len() > AGENT_BROWSER_MAX_SNAPSHOT_CHARS {
+                let mut boundary = AGENT_BROWSER_MAX_SNAPSHOT_CHARS;
+                while boundary > 0 && !snapshot.is_char_boundary(boundary) {
+                    boundary -= 1;
+                }
+                message.push_str(&snapshot[..boundary]);
+                message.push_str(
+                    "\n... [snapshot truncated; call agent_browser_snapshot for the full snapshot]",
+                );
+            } else {
+                message.push_str(snapshot);
+            }
+        }
+        None => {
+            message.push_str(
+                " A fresh snapshot could not be captured; call agent_browser_snapshot and retry with a current ref.",
+            );
+        }
+    }
+    message
+}
+
 // ---------------------------------------------------------------------------
 // External MCP Tool — wraps a single tool from an external server
 // ---------------------------------------------------------------------------
@@ -1059,6 +1401,7 @@ pub struct ExternalMcpTool {
     pool: Arc<ExternalMcpPool>,
     forced_arguments: serde_json::Map<String, serde_json::Value>,
     default_arguments: serde_json::Map<String, serde_json::Value>,
+    agent_browser: bool,
 }
 
 #[async_trait]
@@ -1086,6 +1429,9 @@ impl Tool for ExternalMcpTool {
 
     async fn execute(&self, mut args: serde_json::Value) -> anyhow::Result<ToolResult> {
         apply_argument_policy(&mut args, &self.forced_arguments, &self.default_arguments)?;
+        let snapshot_args = self
+            .agent_browser
+            .then(|| agent_browser_snapshot_args(&args));
         match self
             .pool
             .call_tool(&self.server, &self.mcp_tool_name, args)
@@ -1097,11 +1443,28 @@ impl Tool for ExternalMcpTool {
                 error: None,
             }),
             Err(e) => {
-                error!(tool = %self.mcp_tool_name, error = %e, "MCP tool call failed");
+                let mut error_text = e.to_string();
+                if let Some(snapshot_args) = snapshot_args
+                    && let Some(hint) = classify_stale_browser_error(&error_text)
+                {
+                    let snapshot = tokio::time::timeout(
+                        AGENT_BROWSER_REFRESH_TIMEOUT,
+                        self.pool.call_tool(
+                            &self.server,
+                            AGENT_BROWSER_SNAPSHOT_TOOL,
+                            snapshot_args,
+                        ),
+                    )
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok);
+                    error_text = format_browser_recovery(&error_text, &hint, snapshot.as_deref());
+                }
+                error!(tool = %self.mcp_tool_name, error = %error_text, "MCP tool call failed");
                 Ok(ToolResult {
                     success: false,
                     output: String::new().into(),
-                    error: Some(e.to_string()),
+                    error: Some(error_text),
                 })
             }
         }
@@ -1390,15 +1753,21 @@ impl ExternalMcpPool {
 
                 let (forced_arguments, default_arguments) =
                     tool_argument_maps(server.policy.tools, execution_namespace);
+                let mut tool_description = tool_def.description.clone().unwrap_or_default();
+                let agent_browser = server.runtime == ServerRuntime::AgentBrowser;
+                if agent_browser {
+                    tool_description.push_str(AGENT_BROWSER_STALE_REF_DESCRIPTION);
+                }
                 tools.push(Box::new(ExternalMcpTool {
                     model_tool_name: format!("mcp_{}", tool_def.name),
                     mcp_tool_name: tool_def.name.clone(),
-                    tool_description: tool_def.description.clone().unwrap_or_default(),
+                    tool_description,
                     input_schema: tool_def.input_schema.clone(),
                     server: server_slug.clone(),
                     pool: Arc::clone(self),
                     forced_arguments,
                     default_arguments,
+                    agent_browser,
                 }));
             }
         }
@@ -1933,5 +2302,211 @@ while IFS= read -r line; do
 done
 "#
         .to_string()
+    }
+
+    fn agent_browser_stale_ref_fixture_script() -> String {
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"agent-browser-fixture","version":"0.1.0"}}}'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/list"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"agent_browser_click","description":"Click element","inputSchema":{"type":"object","properties":{"selector":{"type":"string"}}}},{"name":"agent_browser_snapshot","description":"Snapshot page","inputSchema":{"type":"object","properties":{}}}]}}'
+      ;;
+    *'"name":"agent_browser_click"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"Could not locate element with role=button name=Submit"}],"isError":true}}'
+      ;;
+    *'"name":"agent_browser_snapshot"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"- heading \"Example\"\n- button \"Submit\" [ref=e3]\n- link \"Home\" [ref=e1]"}]}}'
+      ;;
+    *)
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown method"}}'
+      ;;
+  esac
+done
+"#
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn agent_browser_stale_ref_error_includes_fresh_snapshot_and_nearest_match() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = temp.path().join("agent-browser.sh");
+        tokio::fs::write(&script, agent_browser_stale_ref_fixture_script())
+            .await
+            .unwrap();
+        let manifest = fixture_manifest(&script, "agent-browser");
+        let connected = ConnectedServer::connect(ServerSpec {
+            manifest: manifest.clone(),
+            runtime: ServerRuntime::AgentBrowser,
+            policy: ServerPolicy::STANDARD,
+        })
+        .await
+        .unwrap();
+        let pool = Arc::new(ExternalMcpPool::new());
+        pool.servers
+            .write()
+            .await
+            .insert(manifest.slug.clone(), Arc::new(Mutex::new(connected)));
+
+        let tools = pool
+            .tools_for_agent(std::slice::from_ref(&manifest.slug), None, "test-agent")
+            .await;
+        let click = tools
+            .iter()
+            .find(|tool| tool.name() == "mcp_agent_browser_click")
+            .expect("agent browser click tool");
+
+        assert!(
+            click
+                .description()
+                .contains("go stale after any page re-render or navigation")
+        );
+
+        let result = click
+            .execute(json!({
+                "selector": "@e28",
+                "namespace": "test",
+                "session": "default",
+                "restore": "default",
+                "restoreSave": "auto"
+            }))
+            .await
+            .unwrap();
+
+        assert!(!result.success);
+        let error = result.error.expect("stale ref error");
+        assert!(error.contains("Could not locate element with role=button name=Submit"));
+        assert!(error.contains("Element refs go stale after any page re-render or navigation."));
+        assert!(
+            error.contains(
+                "Nearest matching element: - button \"Submit\" [ref=e3] (use selector \"@e3\")"
+            ),
+            "{error}"
+        );
+        assert!(error.contains("- link \"Home\" [ref=e1]"), "{error}");
+    }
+
+    #[test]
+    fn stale_snapshot_selector_error_includes_fresh_snapshot_refs() {
+        let error = "Selector 'e28' did not match any element";
+        let hint = classify_stale_browser_error(error).expect("stale selector");
+        assert_eq!(hint, BrowserSelectorHint::Ref("e28".to_string()));
+        let snapshot = "- button \"Submit\" [ref=e3]\n- link \"Home\" [ref=e1]\n";
+
+        let recovered = format_browser_recovery(error, &hint, Some(snapshot));
+
+        assert!(
+            recovered.contains("Element refs go stale after any page re-render"),
+            "{recovered}"
+        );
+        assert!(
+            recovered.contains("- button \"Submit\" [ref=e3]"),
+            "{recovered}"
+        );
+        assert!(
+            recovered.contains("- link \"Home\" [ref=e1]"),
+            "{recovered}"
+        );
+    }
+
+    #[test]
+    fn browser_selector_recovery_suggests_nearest_matching_selector() {
+        let error = "Selector '#submitt' did not match any element";
+        let hint = classify_stale_browser_error(error).expect("stale selector");
+        let snapshot = "- form\n  - button \"Submit\" [ref=e3]\n  - link \"Cancel\" [ref=e4]\n";
+
+        let recovered = format_browser_recovery(error, &hint, Some(snapshot));
+
+        assert!(
+            recovered.contains("Element refs go stale after any page re-render"),
+            "{recovered}"
+        );
+        assert!(
+            recovered.contains(
+                "Nearest matching element: - button \"Submit\" [ref=e3] (use selector \"@e3\")"
+            ),
+            "{recovered}"
+        );
+        assert!(
+            recovered.contains("- link \"Cancel\" [ref=e4]"),
+            "{recovered}"
+        );
+    }
+
+    #[test]
+    fn snapshot_parser_uses_bracketed_ref_marker() {
+        let entries = parse_snapshot_entries(
+            "- link \"pref=docs\" [ref=e7]\n- button \"ref=e2 label\" [ref=e9]\n",
+        );
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].ref_id, "e7");
+        assert_eq!(entries[0].name, "pref=docs");
+        assert_eq!(entries[1].ref_id, "e9");
+        assert_eq!(entries[1].name, "ref=e2 label");
+    }
+
+    #[test]
+    fn scoped_css_selector_does_not_match_button_roles() {
+        let error = "Selector '#button' did not match any element";
+        let hint = classify_stale_browser_error(error).expect("stale selector");
+        let snapshot = "- button \"Submit\" [ref=e3]\n- button \"Cancel\" [ref=e4]\n";
+
+        let recovered = format_browser_recovery(error, &hint, Some(snapshot));
+
+        assert!(
+            !recovered.contains("Nearest matching element"),
+            "{recovered}"
+        );
+        assert!(
+            recovered.contains("- button \"Submit\" [ref=e3]"),
+            "{recovered}"
+        );
+        assert!(
+            recovered.contains("- button \"Cancel\" [ref=e4]"),
+            "{recovered}"
+        );
+    }
+
+    #[test]
+    fn ambiguous_selector_match_does_not_suggest_an_element() {
+        let error = "Selector '#submitt' did not match any element";
+        let hint = classify_stale_browser_error(error).expect("stale selector");
+        let snapshot = "- button \"Submit\" [ref=e3]\n- button \"Submit\" [ref=e4]\n";
+
+        let recovered = format_browser_recovery(error, &hint, Some(snapshot));
+
+        assert!(
+            !recovered.contains("Nearest matching element"),
+            "{recovered}"
+        );
+        assert!(
+            recovered.contains("- button \"Submit\" [ref=e3]"),
+            "{recovered}"
+        );
+        assert!(
+            recovered.contains("- button \"Submit\" [ref=e4]"),
+            "{recovered}"
+        );
+    }
+
+    #[test]
+    fn ref_equals_error_recovers_fresh_snapshot() {
+        let error = "Unknown ref ref=e28";
+        let hint = classify_stale_browser_error(error).expect("stale ref");
+        assert_eq!(hint, BrowserSelectorHint::Ref("e28".to_string()));
+        let snapshot = "- button \"Submit\" [ref=e3]\n";
+
+        let recovered = format_browser_recovery(error, &hint, Some(snapshot));
+
+        assert!(
+            recovered.contains("- button \"Submit\" [ref=e3]"),
+            "{recovered}"
+        );
     }
 }

@@ -431,9 +431,10 @@ fn build_shell_description(security: &SecurityPolicy, timeout_secs: u64) -> Stri
         {timeout_secs}s. \
         Environment: {os_label}. \
         {sed_note}\
-        Output redirections (> and >>) are blocked by policy — use write (with append=true) to \
-        create, replace, or append files instead. {blocked} Prefer read + write over sed/awk \
-        for file edits.",
+        Output redirections (> and >>), heredocs (<<), and `cd` prefixes are blocked by policy — \
+        use write (with append=true) to create, replace, or append files, and run the interpreter \
+        on a workspace-relative script path instead of a heredoc or `cd` prefix. {blocked} Prefer \
+        read + write over sed/awk for file edits.",
         security.workspace_dir.display()
     )
 }

@@ -40,12 +40,12 @@ struct TaskRuntimeInner<S, Execute> {
     started: AtomicBool,
 }
 
-struct PreparedScheduleOccurrence {
-    schedule_id: uuid::Uuid,
-    scheduled_for: DateTime<Utc>,
-    next_run_at: Option<DateTime<Utc>>,
-    item: TaskInboxItem,
-    rejection: Option<TaskRejection>,
+pub(super) struct PreparedScheduleOccurrence {
+    pub(super) schedule_id: uuid::Uuid,
+    pub(super) scheduled_for: DateTime<Utc>,
+    pub(super) next_run_at: Option<DateTime<Utc>>,
+    pub(super) item: TaskInboxItem,
+    pub(super) rejection: Option<TaskRejection>,
 }
 
 impl<S, Execute> Clone for TaskRuntime<S, Execute> {
@@ -289,7 +289,7 @@ where
         for schedule in self.inner.store.schedules().await? {
             let schedule_id = schedule.id;
             let task_id = schedule.task_id;
-            let occurrences = match Self::prepare_schedules(schedule, now) {
+            let occurrences = match prepare_schedules(schedule, now) {
                 Ok(occurrences) => occurrences,
                 Err(error) => {
                     warn!(
@@ -306,82 +306,6 @@ where
             }
         }
         Ok(())
-    }
-
-    fn prepare_schedules(
-        schedule: TaskSchedule,
-        now: DateTime<Utc>,
-    ) -> Result<Vec<PreparedScheduleOccurrence>> {
-        const MAX_CATCH_UP_OCCURRENCES: usize = 512;
-
-        if !schedule.enabled || schedule.next_run_at > now {
-            return Ok(Vec::new());
-        }
-        let timezone: chrono_tz::Tz = schedule
-            .definition
-            .timezone
-            .parse()
-            .context("task schedule has an invalid organization timezone")?;
-        let mut due = Vec::new();
-        let mut scheduled_for = schedule.next_run_at;
-        let mut occurrence_count = schedule.occurrence_count;
-        loop {
-            let next_run_at = schedule
-                .definition
-                .next_after(scheduled_for, occurrence_count.saturating_add(1))
-                .context("evaluate task schedule definition")?;
-            due.push((scheduled_for, next_run_at));
-            let Some(next) = next_run_at else {
-                break;
-            };
-            if next > now || due.len() >= MAX_CATCH_UP_OCCURRENCES {
-                break;
-            }
-            scheduled_for = next;
-            occurrence_count = occurrence_count.saturating_add(1);
-        }
-
-        let last_index = due.len().saturating_sub(1);
-        let mut occurrences = Vec::with_capacity(due.len());
-        for (index, (scheduled_for, next_run_at)) in due.into_iter().enumerate() {
-            let execution_run_id =
-                uuid::Uuid::new_v5(&schedule.id, scheduled_for.to_rfc3339().as_bytes());
-            let submission = TaskSubmission {
-                requested_by: schedule.authorized_by,
-                task_id: schedule.task_id,
-                execution_run_id,
-                project: schedule.project.clone(),
-                target: schedule.target.clone(),
-                content: schedule.content.clone(),
-                trigger: TaskTrigger::Schedule {
-                    schedule_id: schedule.id,
-                    scheduled_for,
-                    next_run_at,
-                    assignment_revision: schedule.revision.clone(),
-                },
-                timezone,
-            };
-            let item = TaskInboxItem::queued(submission, now);
-            let rejection = if index < last_index {
-                Some(TaskRejection {
-                    reason: "missed scheduled occurrence (misfire policy run_once)".to_string(),
-                    terminal_reason: TaskTerminalReason::ScheduleMissed,
-                })
-            } else {
-                (!schedule.runnable).then(|| TaskRejection {
-                    reason: "task is not runnable".to_string(),
-                    terminal_reason: TaskTerminalReason::WorkerInboxRejected,
-                })
-            };
-            occurrences.push(PreparedScheduleOccurrence {
-                schedule_id: schedule.id,
-                scheduled_for,
-                next_run_at,
-                item,
-                rejection,
-            });
-        }
-        Ok(occurrences)
     }
 
     async fn materialize_schedule(&self, occurrence: PreparedScheduleOccurrence) -> Result<()> {
@@ -409,6 +333,108 @@ where
         }
         Ok(())
     }
+}
+
+/// Expand the due occurrences for one schedule and classify each occurrence as
+/// runnable or missed. The most recent due occurrence may run as the single
+/// `run_once` catch-up; all earlier occurrences are recorded as missed rows.
+/// When a stall outlasts the catch-up cap, every retained occurrence is missed
+/// and the schedule advances to the first occurrence after `now` so stale
+/// slots cannot be replayed on every tick.
+pub(super) fn prepare_schedules(
+    schedule: TaskSchedule,
+    now: DateTime<Utc>,
+) -> Result<Vec<PreparedScheduleOccurrence>> {
+    const MAX_CATCH_UP_OCCURRENCES: usize = 512;
+
+    if !schedule.enabled || schedule.next_run_at > now {
+        return Ok(Vec::new());
+    }
+    let timezone: chrono_tz::Tz = schedule
+        .definition
+        .timezone
+        .parse()
+        .context("task schedule has an invalid organization timezone")?;
+    let mut due = Vec::new();
+    let mut scheduled_for = schedule.next_run_at;
+    let mut occurrence_count = schedule.occurrence_count;
+    let mut truncated = false;
+    loop {
+        if due.len() >= MAX_CATCH_UP_OCCURRENCES {
+            truncated = true;
+            break;
+        }
+        let next_run_at = schedule
+            .definition
+            .next_after(scheduled_for, occurrence_count.saturating_add(1))
+            .context("evaluate task schedule definition")?;
+        due.push((scheduled_for, next_run_at));
+        let Some(next) = next_run_at else {
+            break;
+        };
+        if next > now {
+            break;
+        }
+        scheduled_for = next;
+        occurrence_count = occurrence_count.saturating_add(1);
+    }
+
+    let catch_up_next_run_at = if truncated {
+        schedule
+            .definition
+            .next_after(now, occurrence_count)
+            .context("evaluate task schedule definition")?
+    } else {
+        None
+    };
+
+    let last_index = due.len().saturating_sub(1);
+    let mut occurrences = Vec::with_capacity(due.len());
+    for (index, (scheduled_for, next_run_at)) in due.into_iter().enumerate() {
+        let is_last = index == last_index;
+        let next_run_at = if truncated && is_last {
+            catch_up_next_run_at
+        } else {
+            next_run_at
+        };
+        let execution_run_id =
+            uuid::Uuid::new_v5(&schedule.id, scheduled_for.to_rfc3339().as_bytes());
+        let submission = TaskSubmission {
+            requested_by: schedule.authorized_by,
+            task_id: schedule.task_id,
+            execution_run_id,
+            project: schedule.project.clone(),
+            target: schedule.target.clone(),
+            content: schedule.content.clone(),
+            trigger: TaskTrigger::Schedule {
+                schedule_id: schedule.id,
+                scheduled_for,
+                next_run_at,
+                assignment_revision: schedule.revision.clone(),
+            },
+            timezone,
+        };
+        let item = TaskInboxItem::queued(submission, now);
+        let rejection = if truncated || index < last_index {
+            Some(TaskRejection {
+                reason: "missed scheduled occurrence (misfire policy run_once)".to_string(),
+                terminal_reason: TaskTerminalReason::ScheduleMissed,
+            })
+        } else {
+            (!schedule.runnable).then(|| TaskRejection {
+                reason: "task is not runnable".to_string(),
+                terminal_reason: TaskTerminalReason::WorkerInboxRejected,
+            })
+        };
+        occurrences.push(PreparedScheduleOccurrence {
+            schedule_id: schedule.id,
+            scheduled_for,
+            next_run_at,
+            item,
+            rejection,
+        });
+    }
+    Ok(occurrences)
 }
 
 fn state_from_executor_result(result: Result<TaskExecutorOutcome>) -> TaskExecutionState {

@@ -22,6 +22,7 @@ pub enum ShellDenialRule {
     ReadOnly,
     CommandExpansion,
     OutputRedirection,
+    NoCd,
     BlockedExecutable,
     ParentTraversal,
     OutsideWorkspace,
@@ -280,6 +281,96 @@ fn contains_unquoted(s: &str, ch: char) -> bool {
     false
 }
 
+/// Detect a heredoc or here-string redirection outside quotes and comments.
+fn contains_unquoted_heredoc(s: &str) -> bool {
+    let mut chars = s.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_ansi_c = false;
+    let mut at_word_start = true;
+    let mut previous_was_lt = false;
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if in_ansi_c {
+            match c {
+                '\\' => {
+                    let _ = chars.next();
+                }
+                '\'' => in_ansi_c = false,
+                _ => {}
+            }
+            continue;
+        }
+        if in_double {
+            match c {
+                '\\' => {
+                    let _ = chars.next();
+                }
+                '"' => in_double = false,
+                _ => {}
+            }
+            continue;
+        }
+
+        match c {
+            '\\' => match chars.next() {
+                // Backslash-newline is a line continuation, so adjacent tokens
+                // remain adjacent after the shell removes both characters.
+                Some('\n') => {}
+                Some(_) => {
+                    at_word_start = false;
+                    previous_was_lt = false;
+                }
+                None => {}
+            },
+            '#' if at_word_start => {
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        break;
+                    }
+                }
+                at_word_start = true;
+                previous_was_lt = false;
+            }
+            '$' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                in_ansi_c = true;
+                at_word_start = false;
+                previous_was_lt = false;
+            }
+            '\'' => {
+                in_single = true;
+                at_word_start = false;
+                previous_was_lt = false;
+            }
+            '"' => {
+                in_double = true;
+                at_word_start = false;
+                previous_was_lt = false;
+            }
+            '<' => {
+                if previous_was_lt {
+                    return true;
+                }
+                previous_was_lt = true;
+                at_word_start = true;
+            }
+            _ => {
+                previous_was_lt = false;
+                at_word_start =
+                    c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>');
+            }
+        }
+    }
+    false
+}
+
 /// Split a shell command on unquoted separators (`|`, `||`, `&&`, `;`, `\n`).
 fn split_on_unquoted_separators(command: &str) -> Vec<String> {
     let mut segments: Vec<String> = Vec::new();
@@ -372,6 +463,88 @@ fn skip_env_assignments(s: &str) -> &str {
             rest = rest[word.len()..].trim_start();
         } else {
             return rest;
+        }
+    }
+}
+
+fn strip_grouping_prefix(mut segment: &str) -> &str {
+    segment = segment.trim_start();
+    loop {
+        if let Some(rest) = segment.strip_prefix('(') {
+            segment = rest.trim_start();
+            continue;
+        }
+        if let Some(rest) = segment.strip_prefix('{')
+            && (rest.is_empty() || rest.chars().next().is_some_and(char::is_whitespace))
+        {
+            segment = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    segment
+}
+
+/// Resolve the command word that will actually run after shell grouping,
+/// environment assignments, and `command` / `builtin` wrappers.
+fn effective_base_command(segment: &str) -> &str {
+    let mut command = strip_grouping_prefix(skip_env_assignments(segment));
+    loop {
+        let (word, rest) = command
+            .split_once(char::is_whitespace)
+            .unwrap_or((command, ""));
+        let base = word.rsplit('/').next().unwrap_or("");
+        match base {
+            "command" => {
+                let mut tail = rest.trim_start();
+                let mut query = false;
+                loop {
+                    let Some((flag, next)) = tail.split_once(char::is_whitespace) else {
+                        if matches!(tail, "-v" | "-V" | "-pv" | "-pV") {
+                            query = true;
+                        }
+                        break;
+                    };
+                    if flag == "--" {
+                        tail = next.trim_start();
+                        break;
+                    }
+                    if !flag.starts_with('-') {
+                        break;
+                    }
+                    if matches!(flag, "-v" | "-V" | "-pv" | "-pV") {
+                        query = true;
+                        break;
+                    }
+                    tail = next.trim_start();
+                }
+                if query || tail.is_empty() || tail.starts_with('-') {
+                    return "command";
+                }
+                command = strip_grouping_prefix(tail);
+            }
+            "builtin" => {
+                let mut tail = rest.trim_start();
+                loop {
+                    let Some((flag, next)) = tail.split_once(char::is_whitespace) else {
+                        break;
+                    };
+                    if flag == "--" {
+                        tail = next.trim_start();
+                        break;
+                    }
+                    if flag.starts_with('-') {
+                        tail = next.trim_start();
+                        continue;
+                    }
+                    break;
+                }
+                if tail.is_empty() || tail.starts_with('-') {
+                    return "builtin";
+                }
+                command = strip_grouping_prefix(tail);
+            }
+            _ => return base,
         }
     }
 }
@@ -646,6 +819,20 @@ impl SecurityPolicy {
             }
         }
 
+        // Heredoc and here-string redirections (`<<`, `<<<`) are rejected before
+        // argument scanning so the heredoc body is not parsed as shell arguments.
+        if contains_unquoted_heredoc(command) {
+            return Err(Box::new(self.shell_denial(
+                ShellDenialRule::OutputRedirection,
+                "Heredoc and here-string redirection (<<) are unavailable under the compatibility policy",
+                Some(command.to_owned()),
+                Some(ShellSuggestion {
+                    tool: "write",
+                    instruction: "Write the script or input to a workspace file with write, then run the interpreter on that file (for example `python3 script.py`)".into(),
+                }),
+            )));
+        }
+
         let segments = split_on_unquoted_separators(command);
 
         for segment in segments.iter().map(|s| s.trim()) {
@@ -655,17 +842,25 @@ impl SecurityPolicy {
             }
 
             let cmd_part = skip_env_assignments(segment);
-
-            let base_cmd = cmd_part
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .rsplit('/')
-                .next()
-                .unwrap_or("");
+            let base_cmd = effective_base_command(segment);
 
             if base_cmd.is_empty() {
                 continue;
+            }
+
+            if base_cmd == "cd" {
+                return Err(Box::new(self.shell_denial(
+                    ShellDenialRule::NoCd,
+                    format!(
+                        "Changing directories with `cd` is unavailable under the compatibility policy; the shell starts in '{}'",
+                        self.workspace_dir.display()
+                    ),
+                    Some(segment.to_owned()),
+                    Some(ShellSuggestion {
+                        tool: "shell",
+                        instruction: "Omit `cd` and pass workspace-relative paths to the command (for example `python3 path/to/script.py`)".into(),
+                    }),
+                )));
             }
 
             if self
@@ -919,6 +1114,90 @@ mod tests {
             serialized["working_directory"],
             p.workspace_dir.to_string_lossy().as_ref()
         );
+    }
+
+    #[test]
+    fn heredoc_scope_violation_reports_redirection_not_a_spurious_path() {
+        let p = default_policy();
+
+        let denial = p
+            .check_command_scope("cd x-bookmarks && python3 - <<'EOF'\nprint('/')\nEOF")
+            .unwrap_err();
+        let serialized = serde_json::to_value(denial.as_ref()).unwrap();
+
+        assert_eq!(serialized["type"], "scope_violation");
+        assert_eq!(serialized["rule"], "output_redirection");
+        assert_ne!(serialized["offending_value"], "/");
+        assert_eq!(serialized["suggestion"]["tool"], "write");
+        assert!(
+            serialized["suggestion"]["instruction"]
+                .as_str()
+                .unwrap()
+                .contains("python3 script.py")
+        );
+    }
+
+    #[test]
+    fn heredoc_detection_handles_shell_lexical_constructs() {
+        let p = default_policy();
+
+        for command in [
+            "cat <\\\n<EOF",
+            "echo hi # don't\ncat <<EOF\nbody\nEOF",
+            "printf $'a\\'b'; cat <<EOF",
+        ] {
+            let denial = match p.check_command_scope(command) {
+                Ok(()) => panic!("expected scope denial for command: {command:?}"),
+                Err(denial) => denial,
+            };
+            let serialized = serde_json::to_value(denial.as_ref()).unwrap();
+            assert_eq!(serialized["rule"], "output_redirection", "{command}");
+        }
+
+        assert!(p.check_command_scope("echo hi # use <<EOF").is_ok());
+        assert!(p.check_command_scope("printf $'<<'").is_ok());
+    }
+
+    #[test]
+    fn cd_prefixed_command_reports_no_cd_with_a_relative_path_hint() {
+        let p = default_policy();
+
+        let denial = p
+            .check_command_scope("cd x-bookmarks && python3 script.py")
+            .unwrap_err();
+        let serialized = serde_json::to_value(denial.as_ref()).unwrap();
+
+        assert_eq!(serialized["rule"], "no_cd");
+        assert_eq!(serialized["suggestion"]["tool"], "shell");
+        let instruction = serialized["suggestion"]["instruction"].as_str().unwrap();
+        assert!(instruction.contains("path/to/script.py"));
+        assert!(!instruction.contains("x-bookmarks"));
+        assert!(
+            p.check_command_scope("python3 x-bookmarks/script.py")
+                .is_ok()
+        );
+        assert!(p.check_command_scope("printf 'ok <<'").is_ok());
+    }
+
+    #[test]
+    fn cd_wrappers_and_grouping_are_rejected() {
+        let p = default_policy();
+
+        for command in [
+            "command cd dir",
+            "command -- cd dir",
+            "command -p cd dir",
+            "builtin cd dir",
+            "builtin -- cd dir",
+            "(cd dir && python3 script.py)",
+            "{ cd dir; python3 script.py; }",
+        ] {
+            let denial = p.check_command_scope(command).unwrap_err();
+            let serialized = serde_json::to_value(denial.as_ref()).unwrap();
+            assert_eq!(serialized["rule"], "no_cd", "{command}");
+        }
+
+        assert!(p.check_command_scope("command -v cd").is_ok());
     }
 
     #[test]

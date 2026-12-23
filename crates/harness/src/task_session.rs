@@ -408,6 +408,42 @@ pub async fn fail_routine_step_session<P, SessionRt>(
     );
 }
 
+/// A routine-step session that was active when its parent run was cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelledRoutineStepSession {
+    pub step_run_id: Uuid,
+    /// True when a `TurnInterrupted` transcript entry was already recorded for
+    /// this step, so cancellation must only append the terminal status event.
+    pub turn_interrupted_recorded: bool,
+}
+
+/// Terminate routine-step sessions that were still active when their parent
+/// routine run was cancelled. Uses the ordered best-effort session writer so
+/// earlier buffered step events are persisted before the terminal events.
+pub fn cancel_routine_step_sessions<SessionRt>(
+    sessions: &crate::HarnessSessions<SessionRt>,
+    step_sessions: impl IntoIterator<Item = CancelledRoutineStepSession>,
+    reason: &str,
+) where
+    SessionRt: SessionRuntime + 'static,
+{
+    for step_session in step_sessions {
+        let events = if step_session.turn_interrupted_recorded {
+            vec![session_cancelled_terminal_event(
+                step_session.step_run_id,
+                reason,
+            )]
+        } else {
+            session_cancelled_events(step_session.step_run_id, reason)
+        };
+        sessions.record_events_best_effort(
+            step_session.step_run_id,
+            SessionOwnerKind::Task,
+            events,
+        );
+    }
+}
+
 /// Mark a routine-step session terminal without blocking stream processing.
 pub fn transition_routine_step_session<P, SessionRt>(
     harness: &Harness<P, SessionRt>,

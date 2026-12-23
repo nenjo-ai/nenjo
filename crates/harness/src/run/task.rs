@@ -173,6 +173,13 @@ where
                 }
                 _ = join_cancel.cancelled() => {
                     handle.cancel();
+                    while let Ok(event) = handle.events().try_recv() {
+                        let _ = events_tx.send(HarnessEvent::Routine {
+                            session_id: execution_run_id,
+                            execution_run_id,
+                            event,
+                        });
+                    }
                     harness.sessions().record_events(
                         lease.clone(),
                         session_cancelled_events(execution_run_id, "cancelled by supervisor"),
