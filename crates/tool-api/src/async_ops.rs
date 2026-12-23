@@ -108,7 +108,7 @@ impl<T> AsyncControlResult<T> {
         matched_operations: usize,
         elapsed_seconds: u64,
     ) -> Self {
-        let status = if open_operations > 0 {
+        let status = if matched_operations > 0 {
             AsyncControlResultStatus::NoQueuedUpdates
         } else {
             AsyncControlResultStatus::NoMatchingOperations
@@ -797,6 +797,13 @@ mod tests {
         let none = AsyncControlResult::<()>::no_matching_operations_with_counts(0, 0, 0);
         assert_eq!(none.status, AsyncControlResultStatus::NoMatchingOperations);
         assert_eq!(none.elapsed_seconds, Some(0));
+
+        let unrelated = AsyncControlResult::<()>::no_matching_operations_with_counts(1, 0, 0);
+        assert_eq!(
+            unrelated.status,
+            AsyncControlResultStatus::NoMatchingOperations
+        );
+        assert_eq!(unrelated.matched_operations, Some(0));
     }
 
     #[test]

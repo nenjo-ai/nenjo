@@ -1136,14 +1136,28 @@ impl AsyncOpManager {
         self.drain_signals(filter).await
     }
 
-    pub(crate) async fn matching_count(
+    /// Count open model-visible operations matching the requested kind and control.
+    pub(crate) async fn open_matching_count(
         &self,
         kind: Option<AsyncOpKind>,
         control: AsyncControl,
     ) -> usize {
-        self.select_operations_internal(Vec::new(), kind, Some(control))
-            .await
-            .len()
+        let operations = self.inner.operations.lock().await;
+        let mut count = 0;
+        for operation in operations.values() {
+            if !operation.model_visible {
+                continue;
+            }
+            if kind.is_some_and(|kind| operation.kind != kind)
+                || !operation.controls.contains(control)
+            {
+                continue;
+            }
+            if operation.lifecycle.lock().await.is_active() {
+                count += 1;
+            }
+        }
+        count
     }
 
     async fn has_open_matching(&self, filter: &AsyncOpWaitFilter) -> bool {

@@ -157,10 +157,6 @@ impl FileSessionRuntime {
         } else {
             None
         };
-        if upsert.status == SessionStatus::Completed {
-            record.summary.last_error_code = None;
-            record.summary.last_error_summary = None;
-        }
         record.refs.transcript_ref = upsert
             .refs
             .transcript_ref
@@ -210,6 +206,13 @@ impl FileSessionRuntime {
                 SessionSummary::ERROR_SUMMARY_MAX_CHARS,
             ));
         }
+        if matches!(
+            upsert.status,
+            SessionStatus::Completed | SessionStatus::Pending
+        ) {
+            record.summary.last_error_code = None;
+            record.summary.last_error_summary = None;
+        }
 
         self.records.put(&record)?;
         if !existed {
@@ -239,6 +242,11 @@ impl FileSessionRuntime {
         status: SessionStatus,
         existing: &SessionLease,
     ) -> SessionLease {
+        // Pending sessions are not actively running; the admission path releases
+        // the transient lease grant after flushing this batch.
+        if status == SessionStatus::Pending {
+            return SessionLease::default();
+        }
         if Self::is_terminal_status(status) {
             if let Some(lease_token) = existing.lease_token {
                 let _ = self.lease_store.release(grant.session_id, lease_token);
@@ -275,7 +283,7 @@ impl FileSessionRuntime {
         } else {
             None
         };
-        if status == SessionStatus::Completed {
+        if matches!(status, SessionStatus::Completed | SessionStatus::Pending) {
             record.summary.last_error_code = None;
             record.summary.last_error_summary = None;
         }
@@ -711,7 +719,7 @@ impl FileSessionRuntime {
         Ok(updated)
     }
 
-    /// Cancel waiting sessions that were never resumed before `max_age`.
+    /// Cancel waiting or abandoned pending sessions that were never resumed before `max_age`.
     pub async fn expire_waiting_sessions(&self, max_age: std::time::Duration) -> Result<usize> {
         const MAX_CAS_RETRIES: usize = 8;
 
@@ -720,19 +728,27 @@ impl FileSessionRuntime {
         let now = Utc::now();
         let mut expired = 0;
         for original in self.records.list()? {
-            if original.status != SessionStatus::Waiting
-                || now.signed_duration_since(original.updated_at) < max_age
-            {
+            let expiring_status = match original.status {
+                SessionStatus::Waiting => SessionStatus::Waiting,
+                SessionStatus::Pending => SessionStatus::Pending,
+                _ => continue,
+            };
+            if now.signed_duration_since(original.updated_at) < max_age {
                 continue;
             }
+            let status_label = if expiring_status == SessionStatus::Pending {
+                "pending"
+            } else {
+                "waiting"
+            };
             let summary = format!(
-                "waiting session expired after {} seconds without resume (parked_timeout)",
+                "{status_label} session expired after {} seconds without resume (parked_timeout)",
                 max_age.num_seconds()
             );
             let mut current = original;
             let mut transitioned = false;
             for _ in 0..MAX_CAS_RETRIES {
-                if current.status != SessionStatus::Waiting {
+                if current.status != expiring_status {
                     break;
                 }
                 let mut next = current.clone();
@@ -1483,6 +1499,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_session_clears_stale_error_summary() {
+        let dir = tempdir().unwrap();
+        let stores = FileSessionStores::new(dir.path());
+        let runtime = FileSessionRuntime::with_host(stores, "test");
+        let session_id = Uuid::new_v4();
+        let grant = runtime
+            .acquire_session_lease(lease_request(session_id, "test"))
+            .await
+            .unwrap();
+        let upsert = |status| {
+            SessionRuntimeEvent::SessionUpsert(SessionUpsert {
+                session_id,
+                kind: SessionKind::Chat,
+                status,
+                agent: None,
+                project: None,
+                task_id: None,
+                routine: None,
+                execution_run_id: None,
+                parent_session_id: None,
+                lease: None,
+                memory_namespace: None,
+                refs: SessionRefs::default(),
+                metadata: serde_json::Value::Null,
+            })
+        };
+
+        runtime
+            .record_batch(&grant, vec![upsert(SessionStatus::Active)])
+            .await
+            .unwrap();
+        runtime
+            .record_batch(
+                &grant,
+                crate::task_session::session_failed_events(
+                    session_id,
+                    nenjo_events::TaskTerminalReason::QueueTimeout,
+                    "root executions: queue deadline exceeded after 300 seconds",
+                ),
+            )
+            .await
+            .unwrap();
+        runtime
+            .record_batch(
+                &grant,
+                vec![SessionRuntimeEvent::Transition(SessionTransition {
+                    session_id,
+                    worker_id: "harness".to_string(),
+                    phase: None,
+                    status: SessionStatus::Pending,
+                })],
+            )
+            .await
+            .unwrap();
+        let record = runtime.get_session(session_id).await.unwrap().unwrap();
+        assert_eq!(record.status, SessionStatus::Pending);
+        assert!(record.summary.last_error_code.is_none());
+        assert!(record.summary.last_error_summary.is_none());
+        assert!(record.lease.lease_token.is_none());
+
+        runtime
+            .record_batch(
+                &grant,
+                crate::task_session::session_failed_events(
+                    session_id,
+                    nenjo_events::TaskTerminalReason::ModelProviderError,
+                    "provider returned 500",
+                ),
+            )
+            .await
+            .unwrap();
+        runtime
+            .record_batch(&grant, vec![upsert(SessionStatus::Pending)])
+            .await
+            .unwrap();
+        let record = runtime.get_session(session_id).await.unwrap().unwrap();
+        assert_eq!(record.status, SessionStatus::Pending);
+        assert!(record.summary.last_error_code.is_none());
+        assert!(record.summary.last_error_summary.is_none());
+        assert!(record.lease.lease_token.is_none());
+
+        runtime.release_session_lease(grant).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn session_upsert_emits_started_and_duplicate_upsert_is_idempotent() {
         let dir = tempdir().unwrap();
         let stores = FileSessionStores::new(dir.path());
@@ -1981,6 +2082,59 @@ mod tests {
         assert_eq!(
             records.get(recent_id).unwrap().unwrap().status,
             SessionStatus::Waiting
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_pending_sessions_become_cancelled_with_parked_timeout() {
+        let dir = tempdir().unwrap();
+        let stores = FileSessionStores::new(dir.path());
+        let records = stores.records.clone();
+        let runtime = FileSessionRuntime::with_host(stores, "test");
+        let expired_id = Uuid::new_v4();
+        let recent_id = Uuid::new_v4();
+        for (session_id, age) in [
+            (expired_id, chrono::Duration::hours(25)),
+            (recent_id, chrono::Duration::minutes(5)),
+        ] {
+            let mut record = test_record(session_id, SessionStatus::Pending);
+            record.updated_at = Utc::now() - age;
+            records.put(&record).unwrap();
+        }
+
+        assert_eq!(
+            runtime
+                .expire_waiting_sessions(Duration::from_secs(24 * 60 * 60))
+                .await
+                .unwrap(),
+            1
+        );
+
+        let expired = records.get(expired_id).unwrap().unwrap();
+        assert_eq!(expired.status, SessionStatus::Cancelled);
+        assert!(expired.completed_at.is_some());
+        assert_eq!(
+            expired.summary.last_error_code.as_deref(),
+            Some("parked_timeout")
+        );
+        assert!(
+            expired
+                .summary
+                .last_error_summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains("pending session expired"))
+        );
+        let transcript = runtime
+            .read_transcript(expired_id, TranscriptQuery::default())
+            .await
+            .unwrap();
+        assert!(matches!(
+            transcript.last().map(|event| &event.payload),
+            Some(SessionTranscriptEventPayload::TurnInterrupted { .. })
+        ));
+        assert_eq!(
+            records.get(recent_id).unwrap().unwrap().status,
+            SessionStatus::Pending
         );
     }
 }

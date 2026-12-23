@@ -221,6 +221,69 @@ async fn wait_for_missing_task_execution_returns_actionable_failure() {
 }
 
 #[tokio::test]
+async fn wait_for_closed_or_hidden_task_execution_returns_actionable_failure() {
+    let async_ops = AsyncOpManager::new();
+    let tools = build_async_operation_tools(async_ops.clone());
+    let completed = async_ops
+        .start(
+            StartAsyncOp {
+                id: AsyncOpId::new("task_execution_completed"),
+                kind: AsyncOpKind::TaskExecution,
+                label: "task_execution".into(),
+                parent_operation_id: None,
+                parent_tool_name: Some("watch_execution_run".into()),
+                started_summary: "started".into(),
+                model_visible: true,
+                controls: AsyncControls::new(AsyncControl::Inspect).with(AsyncControl::Wait),
+            },
+            None,
+        )
+        .await;
+    completed
+        .handle
+        .complete(
+            AsyncOpSignal::Completed {
+                summary: "done".into(),
+                output: None,
+            },
+            None,
+        )
+        .await;
+    let _hidden = async_ops
+        .start(
+            StartAsyncOp {
+                id: AsyncOpId::new("task_execution_hidden"),
+                kind: AsyncOpKind::TaskExecution,
+                label: "task_execution".into(),
+                parent_operation_id: None,
+                parent_tool_name: Some("watch_execution_run".into()),
+                started_summary: "started".into(),
+                model_visible: false,
+                controls: AsyncControls::new(AsyncControl::Inspect).with(AsyncControl::Wait),
+            },
+            None,
+        )
+        .await;
+    async_ops.drain_signals_now(AsyncOpWaitFilter::all()).await;
+    let wait = tools
+        .iter()
+        .find(|tool| tool.name() == WAIT_TOOL_NAME)
+        .unwrap();
+
+    let result = wait
+        .execute(serde_json::json!({
+            "kind": "task_execution",
+            "seconds": 20
+        }))
+        .await
+        .unwrap();
+    assert!(!result.success);
+    let error = result.error.expect("missing task_execution hint");
+    assert!(error.contains("watch_execution_run"));
+    assert!(error.contains("list_task_execution_runs"));
+}
+
+#[tokio::test]
 async fn wait_timeout_with_open_ability_reports_no_queued_updates_and_elapsed() {
     let async_ops = AsyncOpManager::new();
     let tools = build_async_operation_tools(async_ops.clone());
