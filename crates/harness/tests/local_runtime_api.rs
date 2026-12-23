@@ -4,6 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::Utc;
+use nenjo_harness::task_session::{
+    RoutineStepSessionRecord, cancel_routine_step_sessions, routine_step_session_upsert_event,
+};
 use nenjo_harness::{
     Buffered, FileSessionRuntime, FileSessionStores, Harness, HarnessChatEvent, Manifest,
     ModelProviderFactory, NoopToolFactory, Provider, Streaming,
@@ -1338,4 +1341,81 @@ async fn cancelled_task_records_exactly_one_turn_interrupted() {
         .unwrap()
         .expect("session record");
     assert_eq!(record.status, SessionStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn cancelled_routine_step_sessions_receive_turn_interrupted_and_terminal_status() {
+    let dir = tempdir().unwrap();
+    let stores = FileSessionStores::new(dir.path());
+    let harness = Harness::builder(test_provider().await)
+        .with_session_runtime(FileSessionRuntime::new(stores))
+        .build();
+    let parent_task_id = Uuid::new_v4();
+    let execution_run_id = Uuid::new_v4();
+    let step_run_id = Uuid::new_v4();
+    let record = RoutineStepSessionRecord {
+        parent_task_id,
+        step_run_id,
+        step_slug: "draft",
+        step_name: "Draft",
+        project_slug: "demo_project",
+        routine_slug: Some("editorial-pipeline"),
+        execution_run_id,
+        agent_slug: Some("writer"),
+        agent_name: Some("Writer"),
+        memory_namespace: None,
+    };
+    let lease = harness
+        .sessions()
+        .acquire_lease(step_run_id, "test", SessionOwnerKind::Task)
+        .await
+        .unwrap();
+    harness
+        .sessions()
+        .record_batch(&lease, vec![routine_step_session_upsert_event(&record)])
+        .await
+        .unwrap();
+    harness.sessions().release_lease(lease).await.unwrap();
+
+    cancel_routine_step_sessions(
+        &harness.sessions(),
+        [step_run_id],
+        "cancelled by supervisor",
+    );
+
+    // Flush the ordered best-effort writer with a barrier batch.
+    let barrier_session = Uuid::new_v4();
+    let barrier_lease = harness
+        .sessions()
+        .acquire_lease(barrier_session, "test", SessionOwnerKind::Task)
+        .await
+        .unwrap();
+    harness
+        .sessions()
+        .flush_events(barrier_lease.clone())
+        .await
+        .unwrap();
+    harness
+        .sessions()
+        .release_lease(barrier_lease)
+        .await
+        .unwrap();
+
+    let step = harness
+        .sessions()
+        .get(step_run_id)
+        .await
+        .unwrap()
+        .expect("step session record");
+    assert_eq!(step.status, SessionStatus::Cancelled);
+    let transcript = harness
+        .sessions()
+        .read_transcript(step_run_id, TranscriptQuery::default())
+        .await
+        .unwrap();
+    assert!(transcript.iter().any(|event| matches!(
+        &event.payload,
+        SessionTranscriptEventPayload::TurnInterrupted { reason }
+            if reason == "cancelled by supervisor"
+    )));
 }

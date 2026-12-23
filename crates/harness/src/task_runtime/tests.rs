@@ -7,7 +7,9 @@ use std::sync::{
 #[cfg(feature = "local-runtime")]
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use nenjo_events::{TaskScheduleDefinition, TaskScheduleEnd, TaskScheduleRecurrence};
+use nenjo_events::{
+    TaskScheduleDefinition, TaskScheduleEnd, TaskScheduleIntervalUnit, TaskScheduleRecurrence,
+};
 #[cfg(feature = "local-runtime")]
 use tempfile::tempdir;
 #[cfg(feature = "local-runtime")]
@@ -489,6 +491,39 @@ async fn missed_schedule_occurrences_are_recorded_before_the_latest_due_run() {
 
     assert_eq!(rejected, vec![due, due + chrono::Duration::days(1)]);
     assert_eq!(executed, Some(due + chrono::Duration::days(2)));
+}
+
+#[test]
+fn long_schedule_stall_marks_capped_occurrences_missed_and_jumps_to_future() {
+    let now = Utc::now();
+    let start = now - chrono::Duration::minutes(600);
+    let mut stalled = schedule(TaskScheduleDefinition {
+        starts_at: start,
+        timezone: "UTC".to_string(),
+        recurrence: TaskScheduleRecurrence::Interval {
+            every: 1,
+            unit: TaskScheduleIntervalUnit::Minutes,
+        },
+        end: TaskScheduleEnd::Never,
+    });
+    stalled.next_run_at = start;
+
+    let occurrences = super::runtime::prepare_schedules(stalled, now).unwrap();
+
+    assert_eq!(occurrences.len(), 512);
+    assert!(occurrences.iter().all(|occurrence| matches!(
+        occurrence.rejection,
+        Some(super::TaskRejection {
+            terminal_reason: super::TaskTerminalReason::ScheduleMissed,
+            ..
+        })
+    )));
+    let last = occurrences.last().unwrap();
+    assert!(
+        last.next_run_at
+            .is_some_and(|next_run_at| next_run_at > now),
+        "the schedule must advance past the stall instead of replaying stale slots"
+    );
 }
 
 #[cfg(feature = "local-runtime")]

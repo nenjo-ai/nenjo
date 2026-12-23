@@ -20,8 +20,8 @@ use nenjo_harness::events::HarnessEvent;
 use nenjo_harness::registry::{ActiveExecution, ExecutionKind, ExecutionRegistry};
 use nenjo_harness::request::TaskRequest;
 use nenjo_harness::task_session::{
-    RoutineStepSessionRecord, SessionUpsertMode, TaskSessionRecord, fail_routine_step_session,
-    failure_code, record_routine_step_turn_event, task_memory_namespace,
+    RoutineStepSessionRecord, SessionUpsertMode, TaskSessionRecord, cancel_routine_step_sessions,
+    fail_routine_step_session, failure_code, record_routine_step_turn_event, task_memory_namespace,
     task_session_for_execution, transition_routine_step_session, transition_task_session,
     update_task_checkpoint, upsert_task_session,
 };
@@ -1389,6 +1389,7 @@ where
     let mut terminal_handoffs = Vec::new();
     let mut step_names: HashMap<uuid::Uuid, String> = HashMap::new();
     let mut step_sessions_upserted: HashSet<uuid::Uuid> = HashSet::new();
+    let mut finished_step_sessions: HashSet<uuid::Uuid> = HashSet::new();
     loop {
         tokio::select! {
             event = stream.recv() => {
@@ -1403,6 +1404,7 @@ where
                         if let nenjo::RoutineEvent::StepCompleted { step_run_id, result, .. } = &ev {
                             total_input_tokens += result.input_tokens;
                             total_output_tokens += result.output_tokens;
+                            finished_step_sessions.insert(*step_run_id);
                             if step_sessions_upserted.contains(step_run_id) {
                                 transition_routine_step_session(
                                     harness,
@@ -1455,6 +1457,7 @@ where
                                 error,
                             )
                             .await;
+                            finished_step_sessions.insert(*step_run_id);
                         }
                         if let nenjo::RoutineEvent::Done { result, handoffs, .. } = &ev {
                             routine_passed = result.passed;
@@ -1526,6 +1529,16 @@ where
                 }
             }
             _ = cancel.cancelled() => {
+                let active_step_sessions = step_sessions_upserted
+                    .iter()
+                    .filter(|step_run_id| !finished_step_sessions.contains(step_run_id))
+                    .copied()
+                    .collect::<Vec<_>>();
+                cancel_routine_step_sessions(
+                    &harness.sessions(),
+                    active_step_sessions,
+                    "cancelled by supervisor",
+                );
                 stream.cancel();
                 break;
             }

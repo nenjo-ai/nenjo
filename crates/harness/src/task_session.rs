@@ -408,6 +408,25 @@ pub async fn fail_routine_step_session<P, SessionRt>(
     );
 }
 
+/// Terminate routine-step sessions that were still active when their parent
+/// routine run was cancelled. Uses the ordered best-effort session writer so
+/// earlier buffered step events are persisted before the terminal events.
+pub fn cancel_routine_step_sessions<SessionRt>(
+    sessions: &crate::HarnessSessions<SessionRt>,
+    step_session_ids: impl IntoIterator<Item = Uuid>,
+    reason: &str,
+) where
+    SessionRt: SessionRuntime + 'static,
+{
+    for step_session_id in step_session_ids {
+        sessions.record_events_best_effort(
+            step_session_id,
+            SessionOwnerKind::Task,
+            session_cancelled_events(step_session_id, reason),
+        );
+    }
+}
+
 /// Mark a routine-step session terminal without blocking stream processing.
 pub fn transition_routine_step_session<P, SessionRt>(
     harness: &Harness<P, SessionRt>,

@@ -107,6 +107,9 @@ pub struct ArtifactRecord {
     pub created_at: String,
     /// RFC 3339 finalization timestamp when ready.
     pub ready_at: Option<String>,
+    /// Current organization-relative catalog path for the artifact lineage, when placed.
+    #[serde(default)]
+    pub catalog_path: Option<String>,
 }
 
 /// Artifact detail returned by the metadata endpoint.
@@ -856,18 +859,13 @@ where
                 "Artifact upload completed but its local plaintext cache could not be seeded"
             );
         }
+        let catalog_path = artifact.catalog_path.clone().or(catalog_path);
         Ok(ToolResult {
             success: true,
-            output: serde_json::to_string_pretty(&json!({
-                "artifact_id": artifact.id,
-                "lineage_id": artifact.lineage_id,
-                "revision_number": artifact.revision_number,
-                "name": artifact.name,
-                "media_type": artifact.media_type,
-                "size_bytes": artifact.plaintext_size_bytes,
-                "digest": artifact.plaintext_digest,
-                "catalog_path": catalog_path
-            }))?
+            output: serde_json::to_string_pretty(&artifact_upload_response_json(
+                &artifact,
+                catalog_path.as_deref(),
+            ))?
             .into(),
             error: None,
         })
@@ -880,6 +878,26 @@ where
     fn origin(&self) -> ToolOrigin {
         ToolOrigin::Platform
     }
+}
+
+fn artifact_upload_response_json(artifact: &ArtifactRecord, catalog_path: Option<&str>) -> Value {
+    let mut response = json!({
+        "artifact_id": artifact.id,
+        "lineage_id": artifact.lineage_id,
+        "revision_number": artifact.revision_number,
+        "name": artifact.name,
+        "media_type": artifact.media_type,
+        "size_bytes": artifact.plaintext_size_bytes,
+        "digest": artifact.plaintext_digest,
+        "catalog_path": catalog_path,
+        "catalog_path_status": if catalog_path.is_some() { "cataloged" } else { "unfiled" },
+    });
+    if catalog_path.is_none() {
+        response["catalog_path_note"] = json!(
+            "the logical artifact has no catalog placement; browse unfiled artifacts with list_artifacts"
+        );
+    }
+    response
 }
 
 struct WorkspaceFile {
@@ -1151,6 +1169,7 @@ mod tests {
             ciphertext_digest: digest(b"envelope"),
             created_at: "2026-08-13T00:00:00Z".to_string(),
             ready_at: Some("2026-08-13T00:00:01Z".to_string()),
+            catalog_path: None,
         };
         let metadata = ArtifactMetadata::parse(&record).unwrap();
 
@@ -1170,6 +1189,52 @@ mod tests {
         assert!(!text.contains("artifact-cache"));
     }
 
+    fn artifact_record() -> ArtifactRecord {
+        ArtifactRecord {
+            id: Uuid::new_v4(),
+            org_id: Uuid::new_v4(),
+            state: "ready".to_string(),
+            lineage_id: Uuid::new_v4(),
+            revision_number: 2,
+            previous_artifact_id: Some(Uuid::new_v4()),
+            name: "report.pdf".to_string(),
+            media_type: "application/pdf".to_string(),
+            plaintext_size_bytes: 1_024,
+            ciphertext_size_bytes: 2_048,
+            plaintext_digest: digest(b"pdf"),
+            ciphertext_digest: digest(b"envelope"),
+            created_at: "2026-08-13T00:00:00Z".to_string(),
+            ready_at: Some("2026-08-13T00:00:01Z".to_string()),
+            catalog_path: Some("Reports/report.pdf".to_string()),
+        }
+    }
+
+    #[test]
+    fn upload_response_populates_catalog_path_for_revisions() {
+        let artifact = artifact_record();
+        let response = artifact_upload_response_json(&artifact, artifact.catalog_path.as_deref());
+
+        assert_eq!(response["catalog_path"], "Reports/report.pdf");
+        assert_eq!(response["catalog_path_status"], "cataloged");
+        assert!(response.get("catalog_path_note").is_none());
+        assert_eq!(response["revision_number"], 2);
+    }
+
+    #[test]
+    fn upload_response_explains_when_the_catalog_path_is_unknown() {
+        let artifact = artifact_record();
+        let response = artifact_upload_response_json(&artifact, None);
+
+        assert!(response["catalog_path"].is_null());
+        assert_eq!(response["catalog_path_status"], "unfiled");
+        assert!(
+            response["catalog_path_note"]
+                .as_str()
+                .unwrap()
+                .contains("no catalog placement")
+        );
+    }
+
     #[test]
     fn model_input_pdf_includes_page_count_and_next_tool() {
         let record = ArtifactRecord {
@@ -1187,6 +1252,7 @@ mod tests {
             ciphertext_digest: digest(b"envelope"),
             created_at: "2026-08-13T00:00:00Z".to_string(),
             ready_at: Some("2026-08-13T00:00:01Z".to_string()),
+            catalog_path: None,
         };
         let metadata = ArtifactMetadata::parse(&record).unwrap();
 

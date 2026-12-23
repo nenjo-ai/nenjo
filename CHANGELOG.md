@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `session_read(full=true)` returns long assistant messages and final outputs uncapped; the default 4000-char cap now marks truncation with an omitted-character count.
 - `inspect(include_transcript=true)` records `model_call_in_progress` heartbeats every 30s during long model calls, with elapsed time and attempt, so ability, delegation, and sub-agent runs are distinguishable from hangs.
 - Turns that cannot complete now emit a `turn_interrupted` event with a reason, and the harness finalizes a stream that closes without a terminal turn event.
+- `upload_artifact` responses include the logical artifact's `catalog_path` on revisions too, with an explicit `catalog_path_status: "unfiled"` note when the lineage has no catalog placement.
+- Agent Browser stale-ref failures automatically include a fresh snapshot and the nearest matching element, and the tool descriptions explain that snapshot refs go stale after re-renders or navigation.
+- `get_routine` not-found errors name the nearest routine slug and list available routines.
 
 ### Changed
 
@@ -25,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Routine lanes that never start because worker capacity admission fails are skipped instead of failing the whole routine; step sessions record the queue wait duration and capacity.
 - Routine-triggered sessions use a `routine:<slug>` attribution, and legacy null-agent task sessions are backfilled on recovery.
 - Waiting sessions expire to `cancelled` with a `parked_timeout` reason, and `session_list(status=waiting)` reports waiting age and reason.
+- `shell` reports heredoc/here-string redirection as `output_redirection` and rejects `cd` prefixes with `no_cd` instead of misclassifying heredoc body tokens as outside-workspace paths.
+- Stalled schedule catch-up is capped: occurrences beyond the catch-up window are recorded as missed and the schedule jumps to the first future occurrence instead of replaying stale slots on every tick.
+- Cancelling a routine run terminates its still-active step sessions with `cancelled` status and a `turn_interrupted` terminal event.
 
 ## [0.47.0](https://github.com/nenjo-ai/nenjo/compare/v0.46.0...v0.47.0) - 2026-12-18
 

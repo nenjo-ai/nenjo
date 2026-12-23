@@ -557,6 +557,7 @@ mod tests {
             ciphertext_digest: format!("sha256:{:x}", Sha256::digest(&ciphertext)),
             created_at: "2026-08-13T00:00:00Z".to_string(),
             ready_at: Some("2026-08-13T00:00:00Z".to_string()),
+            catalog_path: None,
         };
         let metadata = ArtifactMetadata::parse(&record).unwrap();
         let repository = Arc::new(TestRepository {

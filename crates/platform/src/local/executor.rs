@@ -88,12 +88,15 @@ async fn local_routine_by_slug<R>(reader: &R, routine: &Slug) -> Result<RoutineM
 where
     R: ManifestReader + Send + Sync,
 {
-    reader
-        .list_routines()
-        .await?
+    let routines = reader.list_routines().await?;
+    let candidates = routines
+        .iter()
+        .map(|item| item.manifest_slug().clone())
+        .collect::<Vec<_>>();
+    routines
         .into_iter()
         .find(|item| item.manifest_slug() == routine)
-        .ok_or_else(|| anyhow!("routine not found: {routine}"))
+        .ok_or_else(|| crate::backend::routine_not_found_error(routine, &candidates))
 }
 
 async fn local_council_by_slug<R>(reader: &R, council: &Slug) -> Result<CouncilManifest>
@@ -2163,6 +2166,27 @@ mod tests {
         assert!(get_value["routine"].get("id").is_none());
         assert!(get_value["routine"]["steps"][0].get("id").is_none());
         assert!(get_value["routine"]["edges"][0].get("id").is_none());
+    }
+
+    #[tokio::test]
+    async fn get_routine_not_found_error_lists_nearest_and_available_slugs() {
+        let TestContext { backend, .. } = backend().await;
+
+        let error = backend
+            .get_routine(RoutinesGetParams {
+                slug: Slug::derive("nightly-buil"),
+            })
+            .await
+            .map(|_| ())
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("routine not found"), "{error}");
+        assert!(error.contains("did you mean 'nightly-build'?"), "{error}");
+        assert!(
+            error.contains("available routines: nightly-build"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

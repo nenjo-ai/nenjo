@@ -38,6 +38,95 @@ fn knowledge_edge_record_from_response(
     edge
 }
 
+fn levenshtein_distance(left: &str, right: &str) -> usize {
+    let left = left.chars().collect::<Vec<_>>();
+    let right = right.chars().collect::<Vec<_>>();
+    if left.is_empty() {
+        return right.len();
+    }
+    if right.is_empty() {
+        return left.len();
+    }
+    let mut previous = (0..=right.len()).collect::<Vec<_>>();
+    let mut current = vec![0; right.len() + 1];
+    for (left_index, left_char) in left.iter().enumerate() {
+        current[0] = left_index + 1;
+        for (right_index, right_char) in right.iter().enumerate() {
+            let substitution = previous[right_index] + usize::from(left_char != right_char);
+            current[right_index + 1] = substitution
+                .min(previous[right_index + 1] + 1)
+                .min(current[right_index] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()]
+}
+
+fn nearest_slug<'a>(query: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    let query_lower = query.to_ascii_lowercase();
+    let mut best: Option<(usize, usize, usize, &'a str)> = None;
+    for candidate in candidates.iter().copied() {
+        let candidate_lower = candidate.to_ascii_lowercase();
+        let distance = levenshtein_distance(&query_lower, &candidate_lower);
+        let max_len = query_lower
+            .chars()
+            .count()
+            .max(candidate_lower.chars().count())
+            .max(1);
+        let suffix_match =
+            candidate_lower.ends_with(&query_lower) || query_lower.ends_with(&candidate_lower);
+        // Require at least 0.4 normalized similarity unless one slug is a
+        // suffix of the other (e.g. a guessed shorter/longer routine name).
+        if !suffix_match && distance * 5 > max_len * 2 {
+            continue;
+        }
+        let candidate_key = (
+            usize::from(!suffix_match),
+            distance,
+            candidate.len(),
+            candidate,
+        );
+        if best.is_none_or(|best_key| candidate_key < best_key) {
+            best = Some(candidate_key);
+        }
+    }
+    best.map(|(_, _, _, candidate)| candidate)
+}
+
+/// Build the not-found error for a routine lookup, including a nearest match
+/// and the bounded list of available routine slugs.
+pub(crate) fn routine_not_found_error(query: &Slug, candidates: &[Slug]) -> anyhow::Error {
+    let mut available = candidates.iter().map(Slug::as_str).collect::<Vec<_>>();
+    available.sort_unstable();
+    available.dedup();
+
+    let mut message = format!("routine not found in local manifest: {query}");
+    if let Some(nearest) = nearest_slug(query.as_str(), &available) {
+        message.push_str(&format!("; did you mean '{nearest}'?"));
+    }
+    if available.is_empty() {
+        message.push_str("; no routines are available in the manifest");
+    } else {
+        const MAX_AVAILABLE: usize = 20;
+        message.push_str("; available routines: ");
+        message.push_str(
+            &available
+                .iter()
+                .take(MAX_AVAILABLE)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        if available.len() > MAX_AVAILABLE {
+            message.push_str(&format!(
+                ", ... ({} total; call list_routines to enumerate)",
+                available.len()
+            ));
+        }
+    }
+    anyhow::anyhow!(message)
+}
+
 fn local_agent_from_record(agent: AgentRecord) -> AgentManifest {
     agent.to_manifest(agent.resolved_prompt_config())
 }
@@ -723,12 +812,15 @@ where
     }
 
     async fn cached_routine(&self, routine: &Slug) -> Result<RoutineManifest> {
-        self.local_store
-            .list_routines()
-            .await?
+        let routines = self.local_store.list_routines().await?;
+        let candidates = routines
+            .iter()
+            .map(|item| item.manifest_slug().clone())
+            .collect::<Vec<_>>();
+        routines
             .into_iter()
             .find(|item| item.manifest_slug() == routine)
-            .ok_or_else(|| anyhow!("routine not found in local manifest: {routine}"))
+            .ok_or_else(|| routine_not_found_error(routine, &candidates))
     }
 
     async fn cached_local_routine(&self, routine: &Slug) -> Result<Option<RoutineManifest>> {
@@ -1632,8 +1724,16 @@ where
             .get_routine_record_optional(&params.slug)
             .await?
         else {
-            let routine = local
-                .ok_or_else(|| anyhow!("routine not found in local manifest: {}", params.slug))?;
+            let Some(routine) = local else {
+                let candidates = self
+                    .merged_manifest()
+                    .await?
+                    .routines
+                    .into_iter()
+                    .map(|routine| routine.slug)
+                    .collect::<Vec<_>>();
+                return Err(routine_not_found_error(&params.slug, &candidates));
+            };
             return Ok(RoutineGetResult {
                 routine: RoutineDocument::from(routine),
             });

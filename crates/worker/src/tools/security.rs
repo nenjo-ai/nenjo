@@ -22,6 +22,7 @@ pub enum ShellDenialRule {
     ReadOnly,
     CommandExpansion,
     OutputRedirection,
+    NoCd,
     BlockedExecutable,
     ParentTraversal,
     OutsideWorkspace,
@@ -276,6 +277,43 @@ fn contains_unquoted(s: &str, ch: char) -> bool {
         if !in_single && !in_double && c == ch {
             return true;
         }
+    }
+    false
+}
+
+/// Split a shell command on unquoted separators (`|`, `||`, `&&`, `;`, `\n`).
+fn contains_unquoted_heredoc(s: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let chars = s.chars().collect::<Vec<_>>();
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        if escaped {
+            escaped = false;
+            index += 1;
+            continue;
+        }
+        if c == '\\' && !in_single {
+            escaped = true;
+            index += 1;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            index += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            index += 1;
+            continue;
+        }
+        if !in_single && !in_double && c == '<' && chars.get(index + 1) == Some(&'<') {
+            return true;
+        }
+        index += 1;
     }
     false
 }
@@ -646,6 +684,20 @@ impl SecurityPolicy {
             }
         }
 
+        // Heredoc and here-string redirections (`<<`, `<<<`) are rejected before
+        // argument scanning so the heredoc body is not parsed as shell arguments.
+        if contains_unquoted_heredoc(command) {
+            return Err(Box::new(self.shell_denial(
+                ShellDenialRule::OutputRedirection,
+                "Heredoc and here-string redirection (<<) are unavailable under the compatibility policy",
+                Some(command.to_owned()),
+                Some(ShellSuggestion {
+                    tool: "write",
+                    instruction: "Write the script or input to a workspace file with write, then run the interpreter on that file (for example `python3 script.py`)".into(),
+                }),
+            )));
+        }
+
         let segments = split_on_unquoted_separators(command);
 
         for segment in segments.iter().map(|s| s.trim()) {
@@ -666,6 +718,21 @@ impl SecurityPolicy {
 
             if base_cmd.is_empty() {
                 continue;
+            }
+
+            if base_cmd == "cd" {
+                return Err(Box::new(self.shell_denial(
+                    ShellDenialRule::NoCd,
+                    format!(
+                        "Changing directories with `cd` is unavailable under the compatibility policy; the shell starts in '{}'",
+                        self.workspace_dir.display()
+                    ),
+                    Some(segment.to_owned()),
+                    Some(ShellSuggestion {
+                        tool: "shell",
+                        instruction: "Omit `cd` and pass workspace-relative paths to the command (for example `python3 x-bookmarks/script.py`)".into(),
+                    }),
+                )));
             }
 
             if self
@@ -919,6 +986,51 @@ mod tests {
             serialized["working_directory"],
             p.workspace_dir.to_string_lossy().as_ref()
         );
+    }
+
+    #[test]
+    fn heredoc_scope_violation_reports_redirection_not_a_spurious_path() {
+        let p = default_policy();
+
+        let denial = p
+            .check_command_scope("cd x-bookmarks && python3 - <<'EOF'\nprint('/')\nEOF")
+            .unwrap_err();
+        let serialized = serde_json::to_value(denial.as_ref()).unwrap();
+
+        assert_eq!(serialized["type"], "scope_violation");
+        assert_eq!(serialized["rule"], "output_redirection");
+        assert_ne!(serialized["offending_value"], "/");
+        assert_eq!(serialized["suggestion"]["tool"], "write");
+        assert!(
+            serialized["suggestion"]["instruction"]
+                .as_str()
+                .unwrap()
+                .contains("python3 script.py")
+        );
+    }
+
+    #[test]
+    fn cd_prefixed_command_reports_no_cd_with_a_relative_path_hint() {
+        let p = default_policy();
+
+        let denial = p
+            .check_command_scope("cd x-bookmarks && python3 script.py")
+            .unwrap_err();
+        let serialized = serde_json::to_value(denial.as_ref()).unwrap();
+
+        assert_eq!(serialized["rule"], "no_cd");
+        assert_eq!(serialized["suggestion"]["tool"], "shell");
+        assert!(
+            serialized["suggestion"]["instruction"]
+                .as_str()
+                .unwrap()
+                .contains("x-bookmarks/script.py")
+        );
+        assert!(
+            p.check_command_scope("python3 x-bookmarks/script.py")
+                .is_ok()
+        );
+        assert!(p.check_command_scope("printf 'ok <<'").is_ok());
     }
 
     #[test]
