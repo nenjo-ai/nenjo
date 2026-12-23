@@ -508,7 +508,7 @@ fn long_schedule_stall_marks_capped_occurrences_missed_and_jumps_to_future() {
     });
     stalled.next_run_at = start;
 
-    let occurrences = super::runtime::prepare_schedules(stalled, now).unwrap();
+    let occurrences = super::runtime::prepare_schedules(stalled.clone(), now).unwrap();
 
     assert_eq!(occurrences.len(), 512);
     assert!(occurrences.iter().all(|occurrence| matches!(
@@ -519,10 +519,53 @@ fn long_schedule_stall_marks_capped_occurrences_missed_and_jumps_to_future() {
         })
     )));
     let last = occurrences.last().unwrap();
+    let next_run_at = last
+        .next_run_at
+        .expect("the schedule must advance past the stall");
+    assert_eq!(next_run_at, now + chrono::Duration::minutes(1));
+    assert!(next_run_at > now);
+
+    stalled.next_run_at = next_run_at;
+    stalled.occurrence_count = stalled.occurrence_count.saturating_add(512);
     assert!(
-        last.next_run_at
-            .is_some_and(|next_run_at| next_run_at > now),
-        "the schedule must advance past the stall instead of replaying stale slots"
+        super::runtime::prepare_schedules(stalled, now)
+            .unwrap()
+            .is_empty(),
+        "a second scheduler tick must not replay stale occurrences"
+    );
+}
+
+#[test]
+fn finite_schedule_stall_preserves_the_next_allowed_occurrence() {
+    let now = Utc::now();
+    let start = now - chrono::Duration::minutes(600);
+    let mut stalled = schedule(TaskScheduleDefinition {
+        starts_at: start,
+        timezone: "UTC".to_string(),
+        recurrence: TaskScheduleRecurrence::Interval {
+            every: 1,
+            unit: TaskScheduleIntervalUnit::Minutes,
+        },
+        end: TaskScheduleEnd::After { occurrences: 513 },
+    });
+    stalled.next_run_at = start;
+
+    let occurrences = super::runtime::prepare_schedules(stalled, now).unwrap();
+
+    assert_eq!(occurrences.len(), 512);
+    assert!(occurrences.iter().all(|occurrence| matches!(
+        occurrence.rejection,
+        Some(super::TaskRejection {
+            terminal_reason: super::TaskTerminalReason::ScheduleMissed,
+            ..
+        })
+    )));
+    assert_eq!(
+        occurrences
+            .last()
+            .and_then(|occurrence| occurrence.next_run_at),
+        Some(now + chrono::Duration::minutes(1)),
+        "the first future occurrence must remain enabled at the End::After boundary"
     );
 }
 

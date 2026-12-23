@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Routine-triggered sessions use a `routine:<slug>` attribution, and legacy null-agent task sessions are backfilled on recovery.
 - Waiting sessions expire to `cancelled` with a `parked_timeout` reason, and `session_list(status=waiting)` reports waiting age and reason.
 - `shell` reports heredoc/here-string redirection as `output_redirection` and rejects `cd` prefixes with `no_cd` instead of misclassifying heredoc body tokens as outside-workspace paths.
-- Stalled schedule catch-up is capped: occurrences beyond the catch-up window are recorded as missed and the schedule jumps to the first future occurrence instead of replaying stale slots on every tick.
+- Stalled schedule catch-up is capped at 512 retained missed occurrences; when a stall outlasts the cap, the schedule jumps directly to the first future occurrence instead of replaying stale slots on every tick.
 - Cancelling a routine run terminates its still-active step sessions with `cancelled` status and a `turn_interrupted` terminal event.
 
 ## [0.47.0](https://github.com/nenjo-ai/nenjo/compare/v0.46.0...v0.47.0) - 2026-12-18

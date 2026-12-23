@@ -382,7 +382,7 @@ pub(super) fn prepare_schedules(
     let catch_up_next_run_at = if truncated {
         schedule
             .definition
-            .next_after(now, occurrence_count.saturating_add(1))
+            .next_after(now, occurrence_count)
             .context("evaluate task schedule definition")?
     } else {
         None

@@ -81,8 +81,8 @@ fn nearest_slug<'a>(query: &str, candidates: &[&'a str]) -> Option<&'a str> {
             continue;
         }
         let candidate_key = (
-            usize::from(!suffix_match),
             distance,
+            usize::from(!suffix_match),
             candidate.len(),
             candidate,
         );
@@ -2296,6 +2296,18 @@ mod tests {
     use nenjo::{ManifestResource, ManifestWriter};
 
     use super::*;
+
+    #[test]
+    fn nearest_slug_prefers_closer_edit_distance_over_suffix_match() {
+        assert_eq!(
+            nearest_slug("nightlytest", &["test", "nightly-test"]),
+            Some("nightly-test")
+        );
+        assert_eq!(
+            nearest_slug("build", &["nightly-build"]),
+            Some("nightly-build")
+        );
+    }
 
     #[test]
     fn domain_reference_requires_canonical_manifest_slug() {

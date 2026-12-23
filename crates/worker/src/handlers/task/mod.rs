@@ -20,10 +20,11 @@ use nenjo_harness::events::HarnessEvent;
 use nenjo_harness::registry::{ActiveExecution, ExecutionKind, ExecutionRegistry};
 use nenjo_harness::request::TaskRequest;
 use nenjo_harness::task_session::{
-    RoutineStepSessionRecord, SessionUpsertMode, TaskSessionRecord, cancel_routine_step_sessions,
-    fail_routine_step_session, failure_code, record_routine_step_turn_event, task_memory_namespace,
-    task_session_for_execution, transition_routine_step_session, transition_task_session,
-    update_task_checkpoint, upsert_task_session,
+    CancelledRoutineStepSession, RoutineStepSessionRecord, SessionUpsertMode, TaskSessionRecord,
+    cancel_routine_step_sessions, fail_routine_step_session, failure_code,
+    record_routine_step_turn_event, task_memory_namespace, task_session_for_execution,
+    transition_routine_step_session, transition_task_session, update_task_checkpoint,
+    upsert_task_session,
 };
 use nenjo_harness::{Harness, ProviderRuntime, TaskExecutorOutcome};
 
@@ -1301,6 +1302,23 @@ struct ResumableRoutineTaskExecution<
     resolutions: Vec<nenjo::routines::human_materialization::ResolvedHumanRequest>,
 }
 
+fn active_routine_step_sessions(
+    upserted: &HashSet<Uuid>,
+    finished: &HashSet<Uuid>,
+    interrupted: &HashSet<Uuid>,
+) -> Vec<CancelledRoutineStepSession> {
+    let mut active = upserted
+        .iter()
+        .filter(|step_run_id| !finished.contains(step_run_id))
+        .map(|step_run_id| CancelledRoutineStepSession {
+            step_run_id: *step_run_id,
+            turn_interrupted_recorded: interrupted.contains(step_run_id),
+        })
+        .collect::<Vec<_>>();
+    active.sort_by_key(|session| session.step_run_id);
+    active
+}
+
 async fn execute_routine_task<P, SessionRt, S, W>(
     exec: RoutineTaskExecution<'_, P, SessionRt, S, W>,
 ) -> Result<TaskExecutionOutcome>
@@ -1390,165 +1408,203 @@ where
     let mut step_names: HashMap<uuid::Uuid, String> = HashMap::new();
     let mut step_sessions_upserted: HashSet<uuid::Uuid> = HashSet::new();
     let mut finished_step_sessions: HashSet<uuid::Uuid> = HashSet::new();
+    let mut interrupted_step_sessions: HashSet<uuid::Uuid> = HashSet::new();
+    let mut cancel_requested = false;
     loop {
-        tokio::select! {
-            event = stream.recv() => {
-                match event {
-                    Some(HarnessEvent::Routine { event: ev, .. }) => {
-                        routine_watch.publish(&ev);
-                        // Track agent identity across step events.
-                        if let nenjo::RoutineEvent::StepStarted { step_run_id, step_name, .. } = &ev {
-                            step_names.insert(*step_run_id, step_name.clone());
-                        }
-                        // Track token totals from completed steps
-                        if let nenjo::RoutineEvent::StepCompleted { step_run_id, result, .. } = &ev {
-                            total_input_tokens += result.input_tokens;
-                            total_output_tokens += result.output_tokens;
-                            finished_step_sessions.insert(*step_run_id);
-                            if step_sessions_upserted.contains(step_run_id) {
-                                transition_routine_step_session(
-                                    harness,
-                                    *step_run_id,
-                                    SessionStatus::Completed,
-                                );
-                            }
-                        }
-                        if let nenjo::RoutineEvent::StepFailed {
-                            step_slug,
-                            step_run_id,
-                            step_name,
-                            error,
-                            ..
-                        } = &ev
-                        {
-                            let routine_step = routine_slug.as_deref().and_then(|routine_slug| {
-                                manifest
-                                    .routines
-                                    .iter()
-                                    .find(|routine| routine.slug.as_str() == routine_slug)
-                                    .and_then(|routine| {
-                                        routine.steps.iter().find(|step| step.slug == *step_slug)
-                                    })
-                            });
-                            let agent_slug = routine_step.and_then(|step| step.agent.as_ref());
-                            let agent_name = agent_slug.and_then(|agent_slug| {
-                                manifest
-                                    .agents
-                                    .iter()
-                                    .find(|agent| agent.slug == *agent_slug)
-                                    .map(|agent| agent.name.as_str())
-                            });
-                            let include_upsert = step_sessions_upserted.insert(*step_run_id);
-                            fail_routine_step_session(
-                                harness,
-                                &RoutineStepSessionRecord {
-                                    parent_task_id: task_id,
-                                    step_run_id: *step_run_id,
-                                    step_slug: step_slug.as_str(),
-                                    step_name,
-                                    project_slug: &project_slug,
-                                    routine_slug: routine_slug.as_deref(),
-                                    execution_run_id,
-                                    agent_slug: agent_slug.map(|slug| slug.as_str()),
-                                    agent_name,
-                                    memory_namespace: step_memory_namespace.as_deref(),
-                                },
-                                include_upsert,
-                                error,
-                            )
-                            .await;
-                            finished_step_sessions.insert(*step_run_id);
-                        }
-                        if let nenjo::RoutineEvent::Done { result, handoffs, .. } = &ev {
-                            routine_passed = result.passed;
-                            terminal_handoffs.clone_from(handoffs);
-                        }
-                        if let nenjo::RoutineEvent::AgentEvent { step_slug, step_run_id, event } = &ev
-                            && let Some(step_name) = step_names.get(step_run_id)
-                        {
-                            let routine_step = routine_slug.as_deref().and_then(|routine_slug| {
-                                manifest
-                                    .routines
-                                    .iter()
-                                    .find(|routine| routine.slug.as_str() == routine_slug)
-                                    .and_then(|routine| {
-                                        routine.steps.iter().find(|step| step.slug == *step_slug)
-                                    })
-                            });
-                            let agent_slug = routine_step.and_then(|step| step.agent.as_ref());
-                            let agent_name = agent_slug.and_then(|agent_slug| {
-                                manifest
-                                    .agents
-                                    .iter()
-                                    .find(|agent| agent.slug == *agent_slug)
-                                    .map(|agent| agent.name.as_str())
-                            });
-                            let agent_id = agent_slug
-                                .map(|agent_slug| {
-                                    crate::resource_resolver::stable_resource_id("agent", agent_slug)
-                                });
-                            let include_upsert = step_sessions_upserted.insert(*step_run_id);
-                            record_routine_step_turn_event(
-                                harness,
-                                &RoutineStepSessionRecord {
-                                    parent_task_id: task_id,
-                                    step_run_id: *step_run_id,
-                                    step_slug: step_slug.as_str(),
-                                    step_name,
-                                    project_slug: &project_slug,
-                                    routine_slug: routine_slug.as_deref(),
-                                    execution_run_id,
-                                    agent_slug: agent_slug.map(|slug| slug.as_str()),
-                                    agent_name,
-                                    memory_namespace: step_memory_namespace.as_deref(),
-                                },
-                                agent_id,
-                                event,
-                                include_upsert,
-                            );
-                        }
-                        for response in routine_event_to_responses(
-                            &ev,
-                            execution_run_id,
-                            Some(task_id),
-                            current_agent_id,
-                            &harness.provider().manifest_snapshot(),
-                        ) {
-                            if let Err(error) = ctx.response_sink.send(response) {
-                                warn!(
-                                    %execution_run_id,
-                                    %task_id,
-                                    error = %error,
-                                    "Failed to queue routine worker response"
-                                );
-                            }
-                        }
-                    }
-                    Some(HarnessEvent::Turn { .. }) | Some(HarnessEvent::DomainEntered { .. }) => {}
-                    None => break,
+        let event = if cancel_requested {
+            stream.recv().await
+        } else {
+            tokio::select! {
+                event = stream.recv() => event,
+                _ = cancel.cancelled() => {
+                    cancel_requested = true;
+                    stream.cancel();
+                    continue;
                 }
             }
-            _ = cancel.cancelled() => {
-                let active_step_sessions = step_sessions_upserted
-                    .iter()
-                    .filter(|step_run_id| !finished_step_sessions.contains(step_run_id))
-                    .copied()
-                    .collect::<Vec<_>>();
-                cancel_routine_step_sessions(
-                    &harness.sessions(),
-                    active_step_sessions,
-                    "cancelled by supervisor",
-                );
-                stream.cancel();
-                break;
+        };
+        match event {
+            Some(HarnessEvent::Routine { event: ev, .. }) => {
+                routine_watch.publish(&ev);
+                // Track agent identity across step events.
+                if let nenjo::RoutineEvent::StepStarted {
+                    step_run_id,
+                    step_name,
+                    ..
+                } = &ev
+                {
+                    step_names.insert(*step_run_id, step_name.clone());
+                }
+                // Track token totals from completed steps
+                if let nenjo::RoutineEvent::StepCompleted {
+                    step_run_id,
+                    result,
+                    ..
+                } = &ev
+                {
+                    total_input_tokens += result.input_tokens;
+                    total_output_tokens += result.output_tokens;
+                    finished_step_sessions.insert(*step_run_id);
+                    if step_sessions_upserted.contains(step_run_id) {
+                        transition_routine_step_session(
+                            harness,
+                            *step_run_id,
+                            SessionStatus::Completed,
+                        );
+                    }
+                }
+                if let nenjo::RoutineEvent::StepFailed {
+                    step_slug,
+                    step_run_id,
+                    step_name,
+                    error,
+                    ..
+                } = &ev
+                {
+                    let routine_step = routine_slug.as_deref().and_then(|routine_slug| {
+                        manifest
+                            .routines
+                            .iter()
+                            .find(|routine| routine.slug.as_str() == routine_slug)
+                            .and_then(|routine| {
+                                routine.steps.iter().find(|step| step.slug == *step_slug)
+                            })
+                    });
+                    let agent_slug = routine_step.and_then(|step| step.agent.as_ref());
+                    let agent_name = agent_slug.and_then(|agent_slug| {
+                        manifest
+                            .agents
+                            .iter()
+                            .find(|agent| agent.slug == *agent_slug)
+                            .map(|agent| agent.name.as_str())
+                    });
+                    let include_upsert = step_sessions_upserted.insert(*step_run_id);
+                    fail_routine_step_session(
+                        harness,
+                        &RoutineStepSessionRecord {
+                            parent_task_id: task_id,
+                            step_run_id: *step_run_id,
+                            step_slug: step_slug.as_str(),
+                            step_name,
+                            project_slug: &project_slug,
+                            routine_slug: routine_slug.as_deref(),
+                            execution_run_id,
+                            agent_slug: agent_slug.map(|slug| slug.as_str()),
+                            agent_name,
+                            memory_namespace: step_memory_namespace.as_deref(),
+                        },
+                        include_upsert,
+                        error,
+                    )
+                    .await;
+                    finished_step_sessions.insert(*step_run_id);
+                }
+                if let nenjo::RoutineEvent::Done {
+                    result, handoffs, ..
+                } = &ev
+                {
+                    routine_passed = result.passed;
+                    terminal_handoffs.clone_from(handoffs);
+                }
+                if let nenjo::RoutineEvent::AgentEvent {
+                    step_slug,
+                    step_run_id,
+                    event,
+                } = &ev
+                    && let Some(step_name) = step_names.get(step_run_id)
+                {
+                    let routine_step = routine_slug.as_deref().and_then(|routine_slug| {
+                        manifest
+                            .routines
+                            .iter()
+                            .find(|routine| routine.slug.as_str() == routine_slug)
+                            .and_then(|routine| {
+                                routine.steps.iter().find(|step| step.slug == *step_slug)
+                            })
+                    });
+                    let agent_slug = routine_step.and_then(|step| step.agent.as_ref());
+                    let agent_name = agent_slug.and_then(|agent_slug| {
+                        manifest
+                            .agents
+                            .iter()
+                            .find(|agent| agent.slug == *agent_slug)
+                            .map(|agent| agent.name.as_str())
+                    });
+                    let agent_id = agent_slug.map(|agent_slug| {
+                        crate::resource_resolver::stable_resource_id("agent", agent_slug)
+                    });
+                    let include_upsert = step_sessions_upserted.insert(*step_run_id);
+                    record_routine_step_turn_event(
+                        harness,
+                        &RoutineStepSessionRecord {
+                            parent_task_id: task_id,
+                            step_run_id: *step_run_id,
+                            step_slug: step_slug.as_str(),
+                            step_name,
+                            project_slug: &project_slug,
+                            routine_slug: routine_slug.as_deref(),
+                            execution_run_id,
+                            agent_slug: agent_slug.map(|slug| slug.as_str()),
+                            agent_name,
+                            memory_namespace: step_memory_namespace.as_deref(),
+                        },
+                        agent_id,
+                        event,
+                        include_upsert,
+                    );
+                    if matches!(event, nenjo::TurnEvent::TurnInterrupted { .. }) {
+                        interrupted_step_sessions.insert(*step_run_id);
+                    }
+                }
+                for response in routine_event_to_responses(
+                    &ev,
+                    execution_run_id,
+                    Some(task_id),
+                    current_agent_id,
+                    &harness.provider().manifest_snapshot(),
+                ) {
+                    if let Err(error) = ctx.response_sink.send(response) {
+                        warn!(
+                            %execution_run_id,
+                            %task_id,
+                            error = %error,
+                            "Failed to queue routine worker response"
+                        );
+                    }
+                }
             }
+            Some(HarnessEvent::Turn { .. }) | Some(HarnessEvent::DomainEntered { .. }) => {}
+            None => break,
         }
     }
 
-    let output = stream.output().await?;
-    Ok(if cancel.is_cancelled() {
-        TaskExecutionOutcome::failed("Cancelled", total_input_tokens, total_output_tokens)
-    } else if routine_passed {
+    if cancel_requested {
+        let active_step_sessions = active_routine_step_sessions(
+            &step_sessions_upserted,
+            &finished_step_sessions,
+            &interrupted_step_sessions,
+        );
+        cancel_routine_step_sessions(
+            &harness.sessions(),
+            active_step_sessions,
+            "cancelled by supervisor",
+        );
+    }
+
+    let output = match stream.output().await {
+        Ok(output) => Some(output),
+        Err(_) if cancel.is_cancelled() => None,
+        Err(error) => return Err(error.into()),
+    };
+    if cancel.is_cancelled() {
+        return Ok(TaskExecutionOutcome::failed(
+            "Cancelled",
+            total_input_tokens,
+            total_output_tokens,
+        ));
+    }
+    let output = output.expect("completed routine stream must produce output");
+    Ok(if routine_passed {
         let attachments = build_handoff_attachments(ctx, &terminal_handoffs).await?;
         TaskExecutionOutcome::success(total_input_tokens, total_output_tokens)
             .with_attachments(attachments)
@@ -1967,13 +2023,42 @@ fn task_execution_result(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
 
-    use super::{materialized_review_form, remove_active_execution_if_current};
+    use super::{
+        active_routine_step_sessions, materialized_review_form, remove_active_execution_if_current,
+    };
     use dashmap::DashMap;
     use nenjo_harness::registry::{ActiveExecution, ExecutionKind, ExecutionRegistry};
     use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
+
+    #[test]
+    fn cancellation_selects_only_unfinished_routine_step_sessions() {
+        let active = Uuid::new_v4();
+        let finished = Uuid::new_v4();
+        let interrupted = Uuid::new_v4();
+        let upserted = HashSet::from([active, finished, interrupted]);
+        let finished_sessions = HashSet::from([finished]);
+        let interrupted_sessions = HashSet::from([interrupted]);
+
+        let selected =
+            active_routine_step_sessions(&upserted, &finished_sessions, &interrupted_sessions);
+
+        assert_eq!(selected.len(), 2);
+        assert!(selected.iter().any(|session| {
+            session.step_run_id == active && !session.turn_interrupted_recorded
+        }));
+        assert!(selected.iter().any(|session| {
+            session.step_run_id == interrupted && session.turn_interrupted_recorded
+        }));
+        assert!(
+            selected
+                .iter()
+                .all(|session| session.step_run_id != finished)
+        );
+    }
 
     #[test]
     fn active_execution_remove_requires_current_registry_token() {

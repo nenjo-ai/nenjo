@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use chrono::Utc;
 use nenjo_harness::task_session::{
-    RoutineStepSessionRecord, cancel_routine_step_sessions, routine_step_session_upsert_event,
+    CancelledRoutineStepSession, RoutineStepSessionRecord, cancel_routine_step_sessions,
+    routine_step_session_upsert_event,
 };
 use nenjo_harness::{
     Buffered, FileSessionRuntime, FileSessionStores, Harness, HarnessChatEvent, Manifest,
@@ -1365,57 +1366,155 @@ async fn cancelled_routine_step_sessions_receive_turn_interrupted_and_terminal_s
         agent_name: Some("Writer"),
         memory_namespace: None,
     };
-    let lease = harness
-        .sessions()
-        .acquire_lease(step_run_id, "test", SessionOwnerKind::Task)
-        .await
-        .unwrap();
-    harness
-        .sessions()
-        .record_batch(&lease, vec![routine_step_session_upsert_event(&record)])
-        .await
-        .unwrap();
-    harness.sessions().release_lease(lease).await.unwrap();
+    let sessions = harness.sessions();
+    sessions.record_events_best_effort(
+        step_run_id,
+        SessionOwnerKind::Task,
+        vec![
+            routine_step_session_upsert_event(&record),
+            SessionRuntimeEvent::Transcript(SessionTranscriptRecord {
+                session_id: step_run_id,
+                turn_id: None,
+                payload: SessionTranscriptEventPayload::SessionStarted {
+                    title: Some("Draft".to_string()),
+                },
+            }),
+        ],
+    );
 
     cancel_routine_step_sessions(
-        &harness.sessions(),
-        [step_run_id],
+        &sessions,
+        [CancelledRoutineStepSession {
+            step_run_id,
+            turn_interrupted_recorded: false,
+        }],
         "cancelled by supervisor",
     );
 
     // Flush the ordered best-effort writer with a barrier batch.
     let barrier_session = Uuid::new_v4();
-    let barrier_lease = harness
-        .sessions()
+    let barrier_lease = sessions
         .acquire_lease(barrier_session, "test", SessionOwnerKind::Task)
         .await
         .unwrap();
-    harness
-        .sessions()
-        .flush_events(barrier_lease.clone())
-        .await
-        .unwrap();
-    harness
-        .sessions()
-        .release_lease(barrier_lease)
-        .await
-        .unwrap();
+    sessions.flush_events(barrier_lease.clone()).await.unwrap();
+    sessions.release_lease(barrier_lease).await.unwrap();
 
-    let step = harness
-        .sessions()
+    let step = sessions
         .get(step_run_id)
         .await
         .unwrap()
         .expect("step session record");
     assert_eq!(step.status, SessionStatus::Cancelled);
-    let transcript = harness
-        .sessions()
+    let transcript = sessions
         .read_transcript(step_run_id, TranscriptQuery::default())
         .await
         .unwrap();
-    assert!(transcript.iter().any(|event| matches!(
-        &event.payload,
-        SessionTranscriptEventPayload::TurnInterrupted { reason }
-            if reason == "cancelled by supervisor"
+    assert_eq!(
+        transcript
+            .iter()
+            .filter(|event| matches!(
+                event.payload,
+                SessionTranscriptEventPayload::TurnInterrupted { .. }
+            ))
+            .count(),
+        1,
+        "cancellation must record exactly one interruption, got {:?}",
+        transcript
+            .iter()
+            .map(|event| serde_json::to_string(&event.payload).unwrap())
+            .collect::<Vec<_>>()
+    );
+    let interrupted_index = transcript
+        .iter()
+        .position(|event| {
+            matches!(
+                &event.payload,
+                SessionTranscriptEventPayload::TurnInterrupted { reason }
+                    if reason == "cancelled by supervisor"
+            )
+        })
+        .expect("cancellation interruption event");
+    assert_eq!(interrupted_index + 1, transcript.len());
+    assert!(matches!(
+        &transcript[interrupted_index - 1].payload,
+        SessionTranscriptEventPayload::SessionStarted { title: Some(title) } if title == "Draft"
+    ));
+    assert!(!transcript.iter().any(|event| matches!(
+        event.payload,
+        SessionTranscriptEventPayload::TurnCompleted { .. }
     )));
+}
+
+#[tokio::test]
+async fn already_interrupted_routine_step_session_gets_only_terminal_cancelled_status() {
+    let dir = tempdir().unwrap();
+    let stores = FileSessionStores::new(dir.path());
+    let harness = Harness::builder(test_provider().await)
+        .with_session_runtime(FileSessionRuntime::new(stores))
+        .build();
+    let step_run_id = Uuid::new_v4();
+    let record = RoutineStepSessionRecord {
+        parent_task_id: Uuid::new_v4(),
+        step_run_id,
+        step_slug: "draft",
+        step_name: "Draft",
+        project_slug: "demo_project",
+        routine_slug: Some("editorial-pipeline"),
+        execution_run_id: Uuid::new_v4(),
+        agent_slug: Some("writer"),
+        agent_name: Some("Writer"),
+        memory_namespace: None,
+    };
+    let sessions = harness.sessions();
+    sessions.record_events_best_effort(
+        step_run_id,
+        SessionOwnerKind::Task,
+        vec![
+            routine_step_session_upsert_event(&record),
+            SessionRuntimeEvent::Transcript(SessionTranscriptRecord {
+                session_id: step_run_id,
+                turn_id: None,
+                payload: SessionTranscriptEventPayload::TurnInterrupted {
+                    reason: "agent cancelled".to_string(),
+                },
+            }),
+        ],
+    );
+
+    cancel_routine_step_sessions(
+        &sessions,
+        [CancelledRoutineStepSession {
+            step_run_id,
+            turn_interrupted_recorded: true,
+        }],
+        "cancelled by supervisor",
+    );
+
+    let barrier_session = Uuid::new_v4();
+    let barrier_lease = sessions
+        .acquire_lease(barrier_session, "test", SessionOwnerKind::Task)
+        .await
+        .unwrap();
+    sessions.flush_events(barrier_lease.clone()).await.unwrap();
+    sessions.release_lease(barrier_lease).await.unwrap();
+
+    let step = sessions
+        .get(step_run_id)
+        .await
+        .unwrap()
+        .expect("step session record");
+    assert_eq!(step.status, SessionStatus::Cancelled);
+    let transcript = sessions
+        .read_transcript(step_run_id, TranscriptQuery::default())
+        .await
+        .unwrap();
+    let interruptions = transcript
+        .iter()
+        .filter_map(|event| match &event.payload {
+            SessionTranscriptEventPayload::TurnInterrupted { reason } => Some(reason.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(interruptions, vec!["agent cancelled"]);
 }

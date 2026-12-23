@@ -1071,20 +1071,20 @@ fn extract_between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str>
     Some(&rest[..end_index])
 }
 
+fn is_agent_browser_ref_id(value: &str) -> bool {
+    let Some(digits) = value.strip_prefix('e') else {
+        return false;
+    };
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+}
+
 fn normalize_ref_selector(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     let trimmed = trimmed
         .strip_prefix('@')
         .or_else(|| trimmed.strip_prefix("ref="))
         .unwrap_or(trimmed);
-    if trimmed.starts_with('e')
-        && trimmed.len() > 1
-        && trimmed[1..].chars().all(|c| c.is_ascii_digit())
-    {
-        Some(trimmed.to_string())
-    } else {
-        None
-    }
+    is_agent_browser_ref_id(trimmed).then(|| trimmed.to_string())
 }
 
 fn classify_selector_hint(raw: &str) -> BrowserSelectorHint {
@@ -1129,8 +1129,9 @@ fn extract_ref_id(error: &str) -> Option<String> {
         if *ch != 'e' {
             continue;
         }
-        let previous_ok =
-            index == 0 || matches!(chars[index - 1].1, '@' | ' ' | ':' | '\'' | '"' | '[');
+        let previous_ok = index == 0
+            || chars[index - 1].1.is_whitespace()
+            || matches!(chars[index - 1].1, '@' | ':' | '\'' | '"' | '[' | '=' | '(');
         if !previous_ok {
             continue;
         }
@@ -1199,14 +1200,15 @@ fn parse_snapshot_entries(snapshot: &str) -> Vec<SnapshotEntry> {
     let mut entries = Vec::new();
     for line in snapshot.lines() {
         let trimmed = line.trim();
-        let Some(ref_position) = trimmed.find("ref=") else {
+        let Some(ref_position) = trimmed.rfind("[ref=") else {
             continue;
         };
-        let ref_id = trimmed[ref_position + 4..]
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric())
-            .collect::<String>();
-        if !ref_id.starts_with('e') || ref_id.len() < 2 {
+        let ref_value = &trimmed[ref_position + 5..];
+        let Some(ref_end) = ref_value.find(']') else {
+            continue;
+        };
+        let ref_id = &ref_value[..ref_end];
+        if !is_agent_browser_ref_id(ref_id) {
             continue;
         }
         let content = trimmed.trim_start_matches('-').trim();
@@ -1219,7 +1221,7 @@ fn parse_snapshot_entries(snapshot: &str) -> Vec<SnapshotEntry> {
             .unwrap_or("")
             .to_string();
         entries.push(SnapshotEntry {
-            ref_id,
+            ref_id: ref_id.to_string(),
             role,
             name,
             line: trimmed.to_string(),
@@ -1260,27 +1262,34 @@ fn browser_match_distance(left: &str, right: &str) -> usize {
     previous[right.len()]
 }
 
-fn selector_match_score(needle: &str, entry: &SnapshotEntry) -> Option<u32> {
-    let role = normalized_match_token(&entry.role);
-    let name = normalized_match_token(&entry.name);
-    if name == needle || role == needle {
-        return Some(1_000);
+fn similarity_score(needle: &str, candidate: &str) -> Option<u32> {
+    if candidate.is_empty() {
+        return None;
     }
     let mut best = None;
-    for candidate in [&name, &role] {
-        if candidate.is_empty() {
-            continue;
-        }
-        if candidate.contains(needle) || needle.contains(candidate.as_str()) {
-            best = Some(best.map_or(850, |score: u32| score.max(850)));
-        }
-        let distance = browser_match_distance(needle, candidate);
-        let max_len = needle.chars().count().max(candidate.chars().count()).max(1);
-        if distance * 2 <= max_len {
-            let similarity = ((max_len - distance) * 1_000 / max_len) as u32;
-            let score = 300 + similarity / 2;
-            best = Some(best.map_or(score, |current: u32| current.max(score)));
-        }
+    if candidate.contains(needle) || needle.contains(candidate) {
+        best = Some(850);
+    }
+    let distance = browser_match_distance(needle, candidate);
+    let max_len = needle.chars().count().max(candidate.chars().count()).max(1);
+    if distance * 2 <= max_len {
+        let similarity = ((max_len - distance) * 1_000 / max_len) as u32;
+        let score = 300 + similarity / 2;
+        best = Some(best.map_or(score, |current: u32| current.max(score)));
+    }
+    best
+}
+
+fn selector_match_score(selector: &str, needle: &str, entry: &SnapshotEntry) -> Option<u32> {
+    let role = normalized_match_token(&entry.role);
+    let name = normalized_match_token(&entry.name);
+    let selector_scoped = matches!(selector.chars().next(), Some('#' | '.' | '['));
+    if !selector_scoped && (name == needle || role == needle) {
+        return Some(1_000);
+    }
+    let mut best = similarity_score(needle, &name);
+    if !selector_scoped && let Some(role_score) = similarity_score(needle, &role) {
+        best = Some(best.map_or(role_score, |score| score.max(role_score)));
     }
     if best.is_none() && entry.line.to_ascii_lowercase().contains(needle) {
         best = Some(400);
@@ -1308,13 +1317,30 @@ fn nearest_snapshot_entry<'a>(
             if needle.is_empty() {
                 return None;
             }
-            entries
-                .iter()
-                .filter_map(|entry| {
-                    selector_match_score(&needle, entry).map(|score| (score, entry))
-                })
-                .max_by_key(|(score, entry)| (*score, usize::MAX.saturating_sub(entry.name.len())))
-                .map(|(_, entry)| entry)
+            let mut best: Option<(u32, &SnapshotEntry)> = None;
+            let mut tied = false;
+            for entry in entries {
+                let Some(score) = selector_match_score(selector, &needle, entry) else {
+                    continue;
+                };
+                match best {
+                    None => {
+                        best = Some((score, entry));
+                        tied = false;
+                    }
+                    Some((best_score, _)) if score > best_score => {
+                        best = Some((score, entry));
+                        tied = false;
+                    }
+                    Some((best_score, _)) if score == best_score => tied = true,
+                    _ => {}
+                }
+            }
+            if tied {
+                None
+            } else {
+                best.map(|(_, entry)| entry)
+            }
         }
         BrowserSelectorHint::Ref(_) => None,
     }
@@ -2408,6 +2434,78 @@ done
         );
         assert!(
             recovered.contains("- link \"Cancel\" [ref=e4]"),
+            "{recovered}"
+        );
+    }
+
+    #[test]
+    fn snapshot_parser_uses_bracketed_ref_marker() {
+        let entries = parse_snapshot_entries(
+            "- link \"pref=docs\" [ref=e7]\n- button \"ref=e2 label\" [ref=e9]\n",
+        );
+
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].ref_id, "e7");
+        assert_eq!(entries[0].name, "pref=docs");
+        assert_eq!(entries[1].ref_id, "e9");
+        assert_eq!(entries[1].name, "ref=e2 label");
+    }
+
+    #[test]
+    fn scoped_css_selector_does_not_match_button_roles() {
+        let error = "Selector '#button' did not match any element";
+        let hint = classify_stale_browser_error(error).expect("stale selector");
+        let snapshot = "- button \"Submit\" [ref=e3]\n- button \"Cancel\" [ref=e4]\n";
+
+        let recovered = format_browser_recovery(error, &hint, Some(snapshot));
+
+        assert!(
+            !recovered.contains("Nearest matching element"),
+            "{recovered}"
+        );
+        assert!(
+            recovered.contains("- button \"Submit\" [ref=e3]"),
+            "{recovered}"
+        );
+        assert!(
+            recovered.contains("- button \"Cancel\" [ref=e4]"),
+            "{recovered}"
+        );
+    }
+
+    #[test]
+    fn ambiguous_selector_match_does_not_suggest_an_element() {
+        let error = "Selector '#submitt' did not match any element";
+        let hint = classify_stale_browser_error(error).expect("stale selector");
+        let snapshot = "- button \"Submit\" [ref=e3]\n- button \"Submit\" [ref=e4]\n";
+
+        let recovered = format_browser_recovery(error, &hint, Some(snapshot));
+
+        assert!(
+            !recovered.contains("Nearest matching element"),
+            "{recovered}"
+        );
+        assert!(
+            recovered.contains("- button \"Submit\" [ref=e3]"),
+            "{recovered}"
+        );
+        assert!(
+            recovered.contains("- button \"Submit\" [ref=e4]"),
+            "{recovered}"
+        );
+    }
+
+    #[test]
+    fn ref_equals_error_recovers_fresh_snapshot() {
+        let error = "Unknown ref ref=e28";
+        let hint = classify_stale_browser_error(error).expect("stale ref");
+        assert_eq!(hint, BrowserSelectorHint::Ref("e28".to_string()));
+        let snapshot = "- button \"Submit\" [ref=e3]\n";
+
+        let recovered = format_browser_recovery(error, &hint, Some(snapshot));
+
+        assert!(
+            recovered.contains("- button \"Submit\" [ref=e3]"),
             "{recovered}"
         );
     }
