@@ -19,12 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `search(mode=files)` treats `dir/**` and `**` as recursive file patterns, and empty results point out an existing directory prefix with a `dir/**/*` suggestion.
-- Chat sessions keep root admission queue timeout/full failures retryable (`pending`) instead of recording a terminal `session_failed`, and successful completion clears any stale `last_error_summary`/`last_error_code`.
+- Chat sessions keep root admission queue timeout/full failures retryable (`pending`) instead of recording a terminal `session_failed`; entering `pending` or `completed` clears stale `last_error_summary`/`last_error_code`, and abandoned pending sessions expire through the parked-session timeout.
 - The `read` tool returns a typed `{content, truncated, next_start_line, total_lines, truncation_reason, notice}` envelope; truncation notices are no longer spliced into file content and the returned shape is identical for bounded and full reads.
 - Failed task executions carry a structured terminal reason, missed schedule occurrences are recorded as explicit execution history rows, and task records retain `last_error_summary`.
 - Routine lanes that never start because worker capacity admission fails are skipped instead of failing the whole routine; step sessions record the queue wait duration and capacity.
 - Routine-triggered sessions use a `routine:<slug>` attribution, and legacy null-agent task sessions are backfilled on recovery.
-- Waiting sessions expire to `cancelled` with a `parked_timeout` reason, and `session_list(status=waiting)` reports waiting age and reason.
+- Waiting and pending sessions expire to `cancelled` with a `parked_timeout` reason, and `session_list(status=waiting)` reports waiting age and reason.
 
 ## [0.47.0](https://github.com/nenjo-ai/nenjo/compare/v0.46.0...v0.47.0) - 2026-12-18
 

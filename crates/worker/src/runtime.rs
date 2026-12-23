@@ -322,7 +322,7 @@ async fn configure_waiting_session_expiry(
     }
     let timeout = Duration::from_secs(parked_timeout_hours.saturating_mul(60).saturating_mul(60));
     if let Err(error) = runtime.expire_waiting_sessions(timeout).await {
-        warn!(%error, "Failed to expire parked waiting sessions on startup");
+        warn!(%error, "Failed to expire parked sessions on startup");
     }
     tokio::spawn(async move {
         loop {
@@ -330,7 +330,7 @@ async fn configure_waiting_session_expiry(
                 _ = shutdown.cancelled() => break,
                 _ = tokio::time::sleep(Duration::from_secs(60 * 60)) => {
                     if let Err(error) = runtime.expire_waiting_sessions(timeout).await {
-                        warn!(%error, "Failed to expire parked waiting sessions");
+                        warn!(%error, "Failed to expire parked sessions");
                     }
                 }
             }

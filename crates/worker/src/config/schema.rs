@@ -466,8 +466,8 @@ pub struct SessionConfig {
     /// Run periodic cleanup every N hours. Set to 0 to disable periodic cleanup.
     #[serde(default = "default_session_cleanup_interval_hours")]
     pub cleanup_interval_hours: u64,
-    /// Cancel parked waiting sessions after this many hours without resume.
-    /// Set to 0 to disable waiting-session expiry.
+    /// Cancel parked waiting or pending sessions after this many hours without resume.
+    /// Set to 0 to disable parked-session expiry.
     #[serde(default = "default_session_parked_timeout_hours")]
     pub parked_timeout_hours: u64,
 }

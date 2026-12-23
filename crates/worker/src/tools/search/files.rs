@@ -132,7 +132,7 @@ impl FileSearchEngine {
 
         let output = if results.is_empty() {
             let mut message = format!("No files matching pattern '{pattern}' found in workspace.");
-            if let Some(hint) = empty_result_hint(workspace, pattern) {
+            if let Some(hint) = empty_result_hint(&self.security, pattern) {
                 message.push(' ');
                 message.push_str(&hint);
             }
@@ -177,7 +177,7 @@ fn normalize_glob_pattern(pattern: &str) -> String {
 /// When a file search returns nothing, point out an existing literal directory
 /// prefix so the model can distinguish "no matches" from a glob that needs
 /// recursive matching.
-fn empty_result_hint(workspace: &std::path::Path, pattern: &str) -> Option<String> {
+fn empty_result_hint(security: &SecurityPolicy, pattern: &str) -> Option<String> {
     let trimmed = pattern.trim();
     let literal_prefix = trimmed
         .split(['*', '?', '[', '{'])
@@ -187,7 +187,8 @@ fn empty_result_hint(workspace: &std::path::Path, pattern: &str) -> Option<Strin
     if literal_prefix.is_empty() {
         return None;
     }
-    if !workspace.join(literal_prefix).is_dir() {
+    let resolved = std::fs::canonicalize(security.workspace_dir.join(literal_prefix)).ok()?;
+    if !resolved.is_dir() || !security.is_resolved_path_allowed(&resolved) {
         return None;
     }
     Some(format!(
@@ -367,6 +368,27 @@ mod tests {
 
         assert!(!result.success);
         assert!(result.error.as_ref().unwrap().contains("Path traversal"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_engine_empty_hint_ignores_symlink_escape_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new().unwrap();
+        let workspace = root.path().join("workspace");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(outside.join("nested")).unwrap();
+        symlink(&outside, workspace.join("escape")).unwrap();
+
+        let tool = FileSearchEngine::new(test_security(workspace));
+        let result = tool.execute(json!({"pattern": "escape"})).await.unwrap();
+
+        assert!(result.success);
+        let output = result.output.text_content();
+        assert!(output.contains("No files matching pattern"));
+        assert!(!output.contains("Directory 'escape' exists"));
     }
 
     #[cfg(unix)]

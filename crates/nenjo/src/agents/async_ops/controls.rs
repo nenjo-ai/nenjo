@@ -198,7 +198,9 @@ async fn wait_for_operations(
         );
     }
     let open_operations = manager.open_model_visible_count().await;
-    let matched_operations = manager.matching_count(args.kind, AsyncControl::Wait).await;
+    let matched_operations = manager
+        .open_matching_count(args.kind, AsyncControl::Wait)
+        .await;
     if open_operations == 0 || matched_operations == 0 {
         return with_task_execution_wait_hint(
             AsyncControlResult::no_matching_operations_with_counts(
@@ -228,7 +230,9 @@ async fn wait_for_operations(
     };
     if result.updates.is_empty() {
         let open_operations = manager.open_model_visible_count().await;
-        let matched_operations = manager.matching_count(args.kind, AsyncControl::Wait).await;
+        let matched_operations = manager
+            .open_matching_count(args.kind, AsyncControl::Wait)
+            .await;
         return with_task_execution_wait_hint(
             AsyncControlResult::no_matching_operations_with_counts(
                 open_operations,
